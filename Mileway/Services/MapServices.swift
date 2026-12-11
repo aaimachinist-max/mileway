@@ -121,22 +121,41 @@ enum PlaceSearch {
         return place(from: item)
     }
 
-    /// Places of one kind around a point, nearest first.
-    static func nearby(kind: StopKind, center: Coordinate, radiusMeters: Double, limit: Int) async -> [Place] {
+    /// Places around a point, nearest first. Searches for `query` when given
+    /// (a brand or place name), otherwise for the kind of place.
+    static func nearby(kind: StopKind, center: Coordinate, radiusMeters: Double, limit: Int, query: String? = nil) async -> [Place] {
         let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = kind.searchQuery
+        let custom = (query ?? "").trimmingCharacters(in: .whitespaces)
+        request.naturalLanguageQuery = custom.isEmpty ? kind.searchQuery : custom
         request.region = MKCoordinateRegion(center: center.cl, latitudinalMeters: radiusMeters * 2, longitudinalMeters: radiusMeters * 2)
-        request.resultTypes = .pointOfInterest
+        if custom.isEmpty { request.resultTypes = .pointOfInterest }
         guard let response = try? await MKLocalSearch(request: request).start() else { return [] }
         var places: [Place] = []
         for item in response.mapItems {
-            var p = place(from: item, kind: kind)
+            // A named search keeps whatever kind Apple reports; a category search keeps the category.
+            var p = place(from: item, kind: custom.isEmpty || kind != .waypoint ? kind : nil)
             p.offMeters = Geo.distance(center, p.coordinate)
             // Apple treats the region as a hint, so drop anything well outside it.
             if p.offMeters <= radiusMeters * 1.6 { places.append(p) }
         }
         places.sort { $0.offMeters < $1.offMeters }
         return Array(places.prefix(limit))
+    }
+
+    /// Find a named place (a city, an address, a landmark) anywhere, leaning
+    /// towards the area the trip covers.
+    static func lookup(_ query: String, around coordinates: [Coordinate]) async -> Place? {
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = query
+        if let minLat = coordinates.map(\.lat).min(), let maxLat = coordinates.map(\.lat).max(),
+           let minLon = coordinates.map(\.lon).min(), let maxLon = coordinates.map(\.lon).max() {
+            let center = Coordinate(lat: (minLat + maxLat) / 2, lon: (minLon + maxLon) / 2)
+            let span = max(150_000, Geo.distance(Coordinate(lat: minLat, lon: minLon), Coordinate(lat: maxLat, lon: maxLon)) * 1.4)
+            request.region = MKCoordinateRegion(center: center.cl, latitudinalMeters: span, longitudinalMeters: span)
+        }
+        guard let response = try? await MKLocalSearch(request: request).start(),
+              let item = response.mapItems.first else { return nil }
+        return place(from: item)
     }
 
     /// Search the whole length of a trip for one kind of place. Calls `onUpdate`

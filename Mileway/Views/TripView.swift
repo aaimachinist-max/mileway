@@ -104,6 +104,7 @@ struct TripView: View {
     @State private var showAddStop = false
     @State private var showSettings = false
     @State private var showSmartPlan = false
+    @State private var showAssistant = false
     @State private var confirmDelete = false
     @State private var exploreKind: StopKind?
     @State private var exploreResults: [Place] = []
@@ -186,6 +187,15 @@ struct TripView: View {
         .sheet(isPresented: $showSmartPlan) {
             SmartPlanSheet(tripID: tripID)
         }
+        .sheet(isPresented: $showAssistant) {
+            AssistantSheet(tripID: tripID) {
+                // Let the assistant sheet finish closing before the next one opens.
+                Task {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    showSmartPlan = true
+                }
+            }
+        }
         .confirmationDialog("Delete this trip?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete \(trip.name)", role: .destructive) {
                 store.delete(tripID)
@@ -251,16 +261,29 @@ struct TripView: View {
     }
 
     private var mapButtons: some View {
-        Button {
-            withAnimation { camera = .automatic }
-        } label: {
-            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 15, weight: .semibold))
-                .frame(width: 42, height: 42)
-                .background(.regularMaterial, in: Circle())
-                .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+        VStack(spacing: 10) {
+            Button {
+                showAssistant = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
+                    .background(Theme.gradient(0), in: Circle())
+                    .shadow(color: Theme.accent.opacity(0.4), radius: 6, y: 3)
+            }
+            .accessibilityLabel("Ask Mileway")
+            Button {
+                withAnimation { camera = .automatic }
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 42, height: 42)
+                    .background(.regularMaterial, in: Circle())
+                    .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+            }
+            .accessibilityLabel("Show the whole route")
         }
-        .accessibilityLabel("Show the whole route")
     }
 
     @ViewBuilder
@@ -349,6 +372,7 @@ struct TripView: View {
                     onSelect: { editingStop = $0 },
                     onAdd: { showAddStop = true },
                     onSmart: { showSmartPlan = true },
+                    onAsk: { showAssistant = true },
                     onMove: { source, destination in
                         store.update(tripID) { $0.stops.move(fromOffsets: source, toOffset: destination) }
                         store.route(tripID)
@@ -499,12 +523,30 @@ struct PlanTab: View {
     let onSelect: (Stop) -> Void
     let onAdd: () -> Void
     let onSmart: () -> Void
+    let onAsk: () -> Void
     let onMove: (IndexSet, Int) -> Void
     let onDelete: (IndexSet) -> Void
     let onRefresh: () -> Void
 
     var body: some View {
         List {
+            Button(action: onAsk) {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles").foregroundStyle(Theme.accent)
+                    Text("Ask: \"find the nearest gas station ahead\"")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "mic.fill").font(.footnote).foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .plainRow(top: 2, bottom: 8)
+
             HStack(spacing: 10) {
                 Button(action: onAdd) {
                     Label("Add stop", systemImage: "plus")
@@ -525,7 +567,7 @@ struct PlanTab: View {
                 }
                 .buttonStyle(CardPressStyle())
             }
-            .plainRow(top: 2, bottom: 8)
+            .plainRow(top: 0, bottom: 8)
 
             if !routing && (itinerary.hasEstimates || itinerary.missingLegs > 0) {
                 Button(action: onRefresh) {

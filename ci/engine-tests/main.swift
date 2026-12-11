@@ -336,5 +336,90 @@ do {
     print(text)
 }
 
+// MARK: Commands
+
+do {
+    let stops = ["Atlanta", "Asheville", "Roanoke", "Shenandoah National Park", "Washington, DC"]
+    func p(_ s: String) -> TripCommand { CommandParser.parse(s, stopNames: stops) }
+
+    var c = p("Find me the nearest gas station that is along the highway and add it to the trip")
+    check(c.action == .addCategory && c.kind == .fuel && c.anchor == .nearMe, "nearest gas along the highway: \(c)")
+    c = p("add a coffee stop near Roanoke")
+    check(c.action == .addCategory && c.kind == .coffee && c.anchor == .nearStop(2), "coffee near Roanoke: \(c)")
+    c = p("I need a hotel around mile 300")
+    check(c.action == .addCategory && c.kind == .lodging && c.anchor == .mile(300), "hotel at mile 300: \(c)")
+    c = p("find lunch halfway")
+    check(c.action == .addCategory && c.kind == .food && c.anchor == .halfway, "lunch halfway: \(c)")
+    c = p("Add a playground")
+    check(c.action == .addCategory && c.kind == .playground && c.anchor == .best, "a playground, anywhere: \(c)")
+    c = p("where's the next rest area?")
+    check(c.action == .addCategory && c.kind == .rest && c.anchor == .nearMe, "next rest area: \(c)")
+    c = p("find an EV charger near me")
+    check(c.kind == .charging && c.anchor == .nearMe, "EV charger is charging, not gas: \(c)")
+    c = p("find parking")
+    check(c.kind != .park, "parking is not a park: \(c)")
+    c = p("find a hotel for the night near Shenandoah")
+    check(c.action == .addCategory && c.kind == .lodging && c.anchor == .nearStop(3), "hotel for the night is a search, not a nights change: \(c)")
+
+    c = p("add Nashville")
+    check(c.action == .addPlace && c.search == "nashville" && c.anchor == .best, "add a city: \(c)")
+    c = p("Add Buc-ee's near Roanoke")
+    check(c.action == .addPlace && c.search == "buc-ee's" && c.anchor == .nearStop(2), "brand near a stop: \(c)")
+    c = p("stop at Natural Bridge and add it to the trip")
+    check(c.action == .addPlace && c.search == "natural bridge", "strips filler: '\(c.search)'")
+    c = p("find the closest Chick-fil-A")
+    check(c.action == .addPlace && c.search == "chick-fil-a" && c.anchor == .nearMe, "closest brand: \(c)")
+
+    c = p("remove Roanoke")
+    check(c.action == .removeStop && c.stopIndex == 2, "remove by name: \(c)")
+    c = p("delete the shenandoah stop")
+    check(c.action == .removeStop && c.stopIndex == 3, "remove by a distinctive word: \(c)")
+    c = p("stay two nights in Asheville")
+    check(c.action == .setNights && c.stopIndex == 1 && c.nights == 2, "two nights: \(c)")
+    c = p("make Roanoke an overnight stop")
+    check(c.action == .setNights && c.stopIndex == 2 && c.nights == 1, "overnight: \(c)")
+    c = p("stay 3 nights in washington")
+    check(c.action == .setNights && c.stopIndex == 4 && c.nights == 3, "3 nights in DC: \(c)")
+
+    check(p("optimize my stops").action == .optimize && p("reverse the route").action == .reverse && p("smart plan").action == .smartPlan, "whole-trip commands")
+    check(p("").action == .unknown && p("??").action == .unknown, "nothing to do")
+    c = p("remove Paris")
+    check(c.action == .removeStop && c.stopIndex == nil, "removing a stop that is not on the trip names no stop: \(c)")
+    check(p("what's the weather").action == .unknown && p("how far is it").action == .unknown, "questions are not turned into stops")
+    check(p("Nashville").action == .unknown, "a bare name with no verb does nothing")
+    check(CommandParser.matchStop(CommandParser.normalize("the park"), stopNames: stops) == nil, "generic words do not match a stop")
+
+    // Model answers are checked and repaired against the keyword reading.
+    let fb = p("find gas near me")
+    var b = CommandParser.build(action: "add_category", kind: "fuel", search: "Shell", anchor: "near_me", stopName: "", number: "", stopNames: stops, fallback: fb)
+    check(b.action == .addCategory && b.kind == .fuel && b.search == "Shell" && b.anchor == .nearMe, "model answer accepted: \(b)")
+    b = CommandParser.build(action: "banana", kind: "", search: "", anchor: "", stopName: "", number: "", stopNames: stops, fallback: fb)
+    check(b == fb, "nonsense action falls back")
+    b = CommandParser.build(action: "add_category", kind: "", search: "", anchor: "best", stopName: "", number: "", stopNames: stops, fallback: fb)
+    check(b.kind == .fuel, "missing kind is filled from the keyword reading")
+    b = CommandParser.build(action: "set_nights", kind: "", search: "", anchor: "", stopName: "Asheville", number: "2", stopNames: stops, fallback: TripCommand())
+    check(b.action == .setNights && b.stopIndex == 1 && b.nights == 2, "model nights: \(b)")
+    b = CommandParser.build(action: "remove_stop", kind: "", search: "", anchor: "", stopName: "Paris", number: "", stopNames: stops, fallback: TripCommand())
+    check(b.action == .unknown, "a stop that is not on the trip is not removed")
+    b = CommandParser.build(action: "add_category", kind: "food", search: "", anchor: "mile", stopName: "", number: "120", stopNames: stops, fallback: TripCommand())
+    check(b.anchor == .mile(120), "model mile: \(b)")
+}
+
+// MARK: Timeout
+
+let sem = DispatchSemaphore(value: 0)
+Task {
+    let fast: Int? = await withTimeout(seconds: 2) { 7 }
+    check(fast == 7, "a fast operation returns its value")
+    let started = Date()
+    let slow: Int? = await withTimeout(seconds: 0.3) {
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+        return 9
+    }
+    check(slow == nil && Date().timeIntervalSince(started) < 2, "a slow operation gives up after the timeout")
+    sem.signal()
+}
+sem.wait()
+
 print("\n\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)
