@@ -120,6 +120,7 @@ struct TripView: View {
     @State private var showAssistant = false
     @State private var showMapSearch = false
     @State private var sharedFile: SharedTripFile?
+    @State private var showShareItinerary = false
     @State private var routeChoice: RouteChoice?
     @State private var routeOptions: [Leg] = []
     @State private var routeOptionsLoading = false
@@ -233,6 +234,9 @@ struct TripView: View {
         }
         .sheet(isPresented: $showSettings) {
             TripSettingsSheet(tripID: tripID)
+        }
+        .sheet(isPresented: $showShareItinerary) {
+            if let trip = store.trip(tripID) { ShareItinerarySheet(trip: trip) }
         }
         .sheet(item: $sharedFile) { file in
             SendTripSheet(file: file)
@@ -726,11 +730,14 @@ struct TripView: View {
                         withAnimation { notice = "Couldn't prepare the trip file" }
                     }
                 } label: {
-                    Label("Send trip to someone", systemImage: "person.2.fill")
+                    Label("Send trip to someone with Mileway", systemImage: "person.2.fill")
                 }
-                ShareLink(item: Export.text(trip)) {
-                    Label("Share itinerary as text", systemImage: "square.and.arrow.up")
+                Button {
+                    showShareItinerary = true
+                } label: {
+                    Label("Share itinerary with map links", systemImage: "square.and.arrow.up")
                 }
+                .disabled(trip.stops.count < 2)
                 if let url = Export.googleMapsURL(trip) {
                     Button {
                         openURL(url)

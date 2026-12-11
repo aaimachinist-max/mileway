@@ -744,3 +744,65 @@ struct SendTripSheet: View {
         .presentationDetents([.medium, .large])
     }
 }
+
+// MARK: - Share the itinerary as a message
+
+/// The trip as a text for someone without Mileway: addresses and links that
+/// open each stop in their own maps app.
+struct ShareItinerarySheet: View {
+    let trip: Trip
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("shareMapLinks") private var linksChoice = Export.MapLinks.both.rawValue
+    @AppStorage("shareBudget") private var includeBudget = false
+
+    private var links: Export.MapLinks { Export.MapLinks(rawValue: linksChoice) ?? .both }
+    private var message: String { Export.message(trip, links: links, includeBudget: includeBudget) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Map links", selection: $linksChoice) {
+                        ForEach(Export.MapLinks.allCases) { choice in
+                            Text(choice.rawValue).tag(choice.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Toggle("Include the budget", isOn: $includeBudget)
+                } header: {
+                    Text("Map links for each stop")
+                } footer: {
+                    Text("They don't need Mileway. Each stop has its address and a link that opens it in their maps app. Google Maps links work on iPhone and Android.")
+                }
+
+                Section {
+                    ShareLink(item: message) {
+                        Label("Send by Messages, WhatsApp or another app", systemImage: "square.and.arrow.up")
+                            .font(.headline)
+                    }
+                    Button {
+                        UIPasteboard.general.string = message
+                        dismiss()
+                    } label: {
+                        Label("Copy the message", systemImage: "doc.on.doc")
+                    }
+                }
+
+                Section("What they get") {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .navigationTitle("Share itinerary")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+}

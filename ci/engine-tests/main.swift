@@ -239,6 +239,44 @@ do {
     check(nights.count == 4, "smart plan suggests the four road nights, got \(nights.count)")
 }
 
+// MARK: Message for people without the app
+
+do {
+    var trip = SampleTrips.blueRidge(startDate: date(2027, 3, 6))
+    trip.stops[2].phone = "(540) 555-0100"
+    trip.stops.insert(Stop(name: "Via I-81", coordinate: Coordinate(lat: 36.5, lon: -81.0), kind: .via), at: 2)
+    trip = routed(trip)
+    let both = Export.message(trip, calendar: utc)
+    check(both.hasPrefix("Blue Ridge to DC\n") && both.contains("DAY 1 · ") && both.contains("1. Atlanta · leave 8:00 AM"), "message starts with the trip and day one")
+    check(both.contains("Big Meadows, Skyline Drive, VA") && both.contains("(540) 555-0100"), "addresses and phone numbers are in the message")
+    check(both.contains("Apple Maps: https://maps.apple.com/?ll=35.59510,-82.55150&q=Asheville"), "Apple Maps pin for a stop")
+    check(both.contains("Google Maps: https://www.google.com/maps/search/?api=1&query=35.59510,-82.55150"), "Google Maps pin for a stop")
+    check(!both.contains("Via I-81") && both.contains("5. Washington, DC"), "shaping points are not listed and numbering skips them")
+    check(both.contains("Whole route in Google Maps:\nhttps://www.google.com/maps/dir/?api=1&origin=33.74900,-84.38800&destination=38.90720,-77.03690&travelmode=driving&waypoints=") && both.contains("36.50000,-81.00000"), "the route link still goes through the shaping point")
+    check(!both.contains("Budget"), "no budget unless asked")
+    let apple = Export.message(trip, links: .apple, includeBudget: true, calendar: utc)
+    check(!apple.contains("google.com") && apple.contains("https://maps.apple.com/") && !apple.contains("Apple Maps: ") && apple.contains("Budget: about $"), "Apple-only message, with budget")
+    let google = Export.message(trip, links: .google, calendar: utc)
+    check(!google.contains("maps.apple.com") && google.contains("maps/search/") && google.contains("Whole route"), "Google-only message")
+    check(both.split(separator: "\n").filter { $0.contains("https://") }.allSatisfy { !$0.contains(" https") || $0.contains(": https") }, "every link is on a line a phone can tap")
+
+    // A name with spaces and symbols still makes a valid link.
+    let odd = Stop(name: "Café & Bar #2", coordinate: atlanta, kind: .food)
+    let link = Export.appleMapsURL(odd)!.absoluteString
+    check(!link.contains(" ") && !link.contains("#") && URL(string: link) != nil, "odd names are escaped: \(link)")
+
+    // Long trips: every stop is in some route link, in order, none dropped.
+    var long = Trip(name: "Long", startDate: date(2027, 3, 6))
+    long.stops = (0..<25).map { Stop(name: "S\($0)", coordinate: Coordinate(lat: 30 + Double($0) * 0.5, lon: -84), kind: .waypoint) }
+    let parts = Export.googleRouteURLs(long).map(\.absoluteString)
+    check(parts.count == 3, "25 stops need three links, got \(parts.count)")
+    check((0..<25).allSatisfy { i in parts.contains { $0.contains(String(format: "%.5f,-84.00000", 30 + Double(i) * 0.5)) } }, "no stop is left out of the route links")
+    check(parts[0].contains("destination=35.00000") && parts[1].contains("origin=35.00000") && parts[1].contains("destination=40.00000") && parts[2].contains("origin=40.00000"), "each link starts where the last ended")
+    check(parts.allSatisfy { ($0.components(separatedBy: "%7C").count - 1) <= 8 }, "at most nine stops between the ends of a link")
+    check(Export.message(long, calendar: utc).contains("Route part 1 of 3 in Google Maps:"), "long trips name their parts")
+    check(Export.googleRouteURLs(Trip(name: "One", startDate: date(2027, 3, 6))).isEmpty, "no route link without two stops")
+}
+
 // MARK: Itinerary
 
 do {
