@@ -92,6 +92,33 @@ final class TripStore {
         route(id)
     }
 
+    // MARK: Sharing
+
+    /// Write the trip to a temporary file ready to hand to the share sheet.
+    func exportFile(_ id: UUID) -> URL? {
+        guard let trip = trip(id), let data = TripShare.encode(trip) else { return nil }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shared-trips", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(TripShare.fileName(for: trip))
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// Add a trip someone sent. Returns the new trip's id, or nil if the data is not a Mileway trip.
+    @discardableResult
+    func importTrip(from data: Data) -> UUID? {
+        guard let trip = TripShare.decode(data) else { return nil }
+        trips.append(trip)
+        save()
+        // Fills in any legs the sender had not routed; routed legs arrive in the file.
+        route(trip.id)
+        return trip.id
+    }
+
     func setDefaults(_ settings: TripSettings) {
         defaults = settings
         if let data = try? JSONEncoder().encode(settings) {

@@ -405,6 +405,29 @@ do {
     check(b.anchor == .mile(120), "model mile: \(b)")
 }
 
+// MARK: Sharing a trip
+
+do {
+    var trip = routed(SampleTrips.blueRidge(startDate: date(2027, 3, 6)))
+    trip.extras = [ExtraCost(label: "Parking", amount: 40)]
+    trip.stops[2].notes = "Try the market"
+    let data = TripShare.encode(trip)!
+    let copy = TripShare.decode(data)!
+    check(copy.id != trip.id, "an imported trip gets its own id")
+    check(zip(copy.stops, trip.stops).allSatisfy { $0.id != $1.id && $0.name == $1.name && $0.coordinate == $1.coordinate && $0.nights == $1.nights },
+          "stops arrive intact with fresh ids")
+    check(copy.stops[2].notes == "Try the market" && copy.extras.first?.amount == 40 && copy.settings == trip.settings, "notes, costs and settings travel too")
+    check((1..<copy.stops.count).allSatisfy { copy.legInto($0) != nil }, "the route comes with the file, so it opens without a connection")
+    check(close(ItineraryBuilder.build(copy, calendar: utc).totalMeters, ItineraryBuilder.build(trip, calendar: utc).totalMeters, within: 1), "same distance on both phones")
+    check(TripShare.decode(Data("hello".utf8)) == nil, "a random file is refused")
+    check(TripShare.decode(try! JSONEncoder().encode([trip])) == nil, "a file in another shape is refused")
+    var named = trip
+    named.name = "Mom's / Dad's: trip?"
+    check(TripShare.fileName(for: named) == "Moms  Dads trip.mileway", "file names are made safe: \(TripShare.fileName(for: named))")
+    named.name = "///"
+    check(TripShare.fileName(for: named) == "Trip.mileway", "empty names get a default")
+}
+
 // MARK: Timeout
 
 let sem = DispatchSemaphore(value: 0)

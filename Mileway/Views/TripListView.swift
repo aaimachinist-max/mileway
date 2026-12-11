@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TripListView: View {
     @Environment(TripStore.self) private var store
@@ -6,6 +7,8 @@ struct TripListView: View {
     @State private var showNewTrip = false
     @State private var showDefaults = false
     @State private var deleteCandidate: Trip?
+    @State private var showImporter = false
+    @State private var importMessage: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -43,6 +46,14 @@ struct TripListView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Mileway")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .accessibilityLabel("Open a trip someone sent you")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showDefaults = true
@@ -51,6 +62,18 @@ struct TripListView: View {
                     }
                     .accessibilityLabel("My defaults")
                 }
+            }
+            // A .mileway file opened from Messages, Mail, AirDrop or Files lands here.
+            .onOpenURL { url in
+                importTrip(at: url)
+            }
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType(filenameExtension: TripEnvelope.fileExtension) ?? .data, .json, .data]) { result in
+                if case .success(let url) = result { importTrip(at: url) }
+            }
+            .alert("Shared trip", isPresented: importAlertBinding) {
+                Button("OK", role: .cancel) { importMessage = nil }
+            } message: {
+                Text(importMessage ?? "")
             }
             .overlay(alignment: .bottom) {
                 if !store.trips.isEmpty {
@@ -88,6 +111,21 @@ struct TripListView: View {
                 Button("Cancel", role: .cancel) { deleteCandidate = nil }
             }
         }
+    }
+
+    private var importAlertBinding: Binding<Bool> {
+        Binding(get: { importMessage != nil }, set: { if !$0 { importMessage = nil } })
+    }
+
+    private func importTrip(at url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), let id = store.importTrip(from: data) else {
+            importMessage = "That file isn't a Mileway trip, or it couldn't be read."
+            return
+        }
+        path = [id]
+        importMessage = "\(store.trip(id)?.name ?? "The trip") was added to your trips. It's your own copy: changes you make aren't sent back."
     }
 
     private var deleteBinding: Binding<Bool> {

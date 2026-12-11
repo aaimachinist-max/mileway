@@ -106,6 +106,9 @@ struct TripView: View {
     @State private var showSmartPlan = false
     @State private var showAssistant = false
     @State private var showMapSearch = false
+    @State private var sharedFile: SharedTripFile?
+    @AppStorage("mapKind") private var mapKind = "standard"
+    @AppStorage("mapTraffic") private var mapTraffic = false
     @State private var tappedFeature: MapFeature?
     @State private var detailItem: MKMapItem?
     @State private var selectedFromTap = false
@@ -194,6 +197,9 @@ struct TripView: View {
         .sheet(isPresented: $showSettings) {
             TripSettingsSheet(tripID: tripID)
         }
+        .sheet(item: $sharedFile) { file in
+            SendTripSheet(file: file)
+        }
         .sheet(isPresented: $showSmartPlan) {
             SmartPlanSheet(tripID: tripID)
         }
@@ -274,7 +280,7 @@ struct TripView: View {
             }
             UserAnnotation()
         }
-        .mapStyle(.standard(elevation: .realistic))
+        .mapStyle(currentMapStyle)
         // Shops, restaurants, parks and other places on the map can be tapped, as in Apple Maps.
         .mapFeatureSelectionDisabled { feature in
             feature.kind != MapFeature.FeatureKind.pointOfInterest
@@ -303,8 +309,38 @@ struct TripView: View {
         )
     }
 
+    /// Standard, satellite or hybrid, as chosen with the layers button.
+    private var currentMapStyle: MapStyle {
+        switch mapKind {
+        case "satellite":
+            return .imagery(elevation: .realistic)
+        case "hybrid":
+            return .hybrid(elevation: .realistic, showsTraffic: mapTraffic)
+        default:
+            return .standard(elevation: .realistic, showsTraffic: mapTraffic)
+        }
+    }
+
     private var mapButtons: some View {
         VStack(spacing: 10) {
+            Menu {
+                Picker("Map type", selection: $mapKind) {
+                    Label("Standard", systemImage: "map").tag("standard")
+                    Label("Satellite", systemImage: "globe.americas.fill").tag("satellite")
+                    Label("Hybrid", systemImage: "square.2.layers.3d").tag("hybrid")
+                }
+                Toggle(isOn: $mapTraffic) {
+                    Label("Traffic", systemImage: "car.2.fill")
+                }
+                .disabled(mapKind == "satellite")
+            } label: {
+                Image(systemName: "square.2.layers.3d")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 42, height: 42)
+                    .background(.regularMaterial, in: Circle())
+                    .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+            }
+            .accessibilityLabel("Map type")
             Button {
                 showAssistant = true
             } label: {
@@ -522,8 +558,17 @@ struct TripView: View {
                     Label("Refresh route", systemImage: "arrow.clockwise")
                 }
                 Divider()
+                Button {
+                    if let url = store.exportFile(tripID) {
+                        sharedFile = SharedTripFile(url: url, tripName: trip.name)
+                    } else {
+                        withAnimation { notice = "Couldn't prepare the trip file" }
+                    }
+                } label: {
+                    Label("Send trip to someone", systemImage: "person.2.fill")
+                }
                 ShareLink(item: Export.text(trip)) {
-                    Label("Share itinerary", systemImage: "square.and.arrow.up")
+                    Label("Share itinerary as text", systemImage: "square.and.arrow.up")
                 }
                 if let url = Export.googleMapsURL(trip) {
                     Button {

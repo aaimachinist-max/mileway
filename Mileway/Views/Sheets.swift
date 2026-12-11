@@ -568,3 +568,64 @@ struct StopEditorSheet: View {
         dismiss()
     }
 }
+
+// MARK: - Send a trip
+
+struct SharedTripFile: Identifiable {
+    let id = UUID()
+    let url: URL
+    let tripName: String
+}
+
+/// Hands the whole trip to someone else who has Mileway.
+struct SendTripSheet: View {
+    let file: SharedTripFile
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 72, height: 72)
+                    .background(Theme.gradient(0), in: Circle())
+                    .padding(.top, 8)
+                Text("Send \(file.tripName)")
+                    .font(Theme.title(22))
+                    .multilineTextAlignment(.center)
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Goes by Messages, AirDrop, Mail or any app", systemImage: "paperplane.fill")
+                    Label("They tap the file and choose Mileway to open it", systemImage: "hand.tap.fill")
+                    Label("They get every stop, the route, times and budget", systemImage: "map.fill")
+                    Label("It's a copy: later changes on either phone aren't synced", systemImage: "doc.on.doc.fill")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                ShareLink(item: file.url) {
+                    Label("Choose who to send it to", systemImage: "square.and.arrow.up")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 15)
+                        .foregroundStyle(.white)
+                        .background(Theme.gradient(0), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                Text("They need Mileway installed first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .navigationTitle("Send trip")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
