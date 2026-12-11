@@ -593,6 +593,17 @@ struct TripView: View {
                 if store.isRouting(tripID) {
                     ProgressView().controlSize(.small)
                 }
+                Spacer(minLength: 0)
+                Button {
+                    detent = detent == .full ? .half : .full
+                } label: {
+                    Image(systemName: detent == .full ? "chevron.down" : "chevron.up")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .background(Color.primary.opacity(0.07), in: Circle())
+                }
+                .accessibilityLabel(detent == .full ? "Show the map" : "Show the full plan")
             }
             Picker("View", selection: $tab) {
                 ForEach(PlannerTab.allCases) { t in
@@ -1001,7 +1012,9 @@ struct PlanTab: View {
                         onLeg: { onLeg(row.index) })
                     .contentShape(Rectangle())
                     .onTapGesture { onSelect(trip.stops[row.index]) }
-                    .plainRow(top: 0, bottom: 0)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 12))
             }
             .onMove(perform: onMove)
             .onDelete(perform: onDelete)
@@ -1030,6 +1043,52 @@ private extension View {
     }
 }
 
+/// The picture for a stop, with the day's weather tucked into its corner.
+struct StopPhoto: View {
+    let stop: Stop
+    var forecast: DayWeather? = nil
+    var alertCount: Int = 0
+    var size: CGFloat = 86
+    var onWeather: () -> Void = {}
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let picture = PhotoStore.shared.image(for: stop.coordinate) {
+                    Image(uiImage: picture)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        Rectangle().fill(Theme.color(for: stop.kind).gradient)
+                        Image(systemName: stop.kind.symbol)
+                            .font(.system(size: size * 0.3, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.9))
+                    }
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            if forecast != nil || alertCount > 0 {
+                WeatherChip(day: forecast, alerts: alertCount)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(5)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onWeather() }
+            }
+        }
+        .task(id: PhotoStore.key(stop.coordinate)) {
+            await PhotoStore.shared.load(stop.coordinate)
+        }
+    }
+}
+
+/// One stop in the plan: a day header when the day changes, the drive that
+/// gets you here, then a card with the details on the left and the picture
+/// on the right. A coloured line down the left ties the day together.
 struct StopRow: View {
     let stop: Stop
     let row: ItineraryRow
@@ -1041,6 +1100,10 @@ struct StopRow: View {
     var alertCount: Int = 0
     var onWeather: () -> Void = {}
     var onLeg: () -> Void = {}
+
+    private let rail: CGFloat = 30
+
+    private var color: Color { Theme.dayColor(row.day) }
 
     /// A line worth the traveler's attention: a missed time, or what the weather means here.
     private var advisory: (text: String, good: Bool)? {
@@ -1054,7 +1117,7 @@ struct StopRow: View {
         return nil
     }
 
-    private var subtitle: String {
+    private var timeLine: String {
         if row.index == 0 {
             if let depart = row.depart { return "Leave \(Fmt.time(depart))" }
             return stop.address
@@ -1067,76 +1130,134 @@ struct StopRow: View {
             // A fixed leave time: say when, with the day if it is not today.
             let sameDay = Calendar.current.isDate(leave, inSameDayAs: arrive)
             text += " · leave \(sameDay ? "" : Fmt.dayDate(leave) + " ")\(Fmt.time(leave))"
-        } else if row.nights > 0 {
-            text += " · \(Fmt.plural(row.nights, "night"))"
-        } else if !isLast && stop.dwellMinutes > 0 {
+        } else if row.nights == 0 && !isLast && stop.dwellMinutes > 0 {
             text += " · \(Fmt.duration(Double(stop.dwellMinutes) * 60)) stop"
         }
         return text
     }
 
+    /// Small line above the name: what kind of stop, nights, cost.
+    private var tagLine: String {
+        var parts = [stop.kind.label.uppercased()]
+        if row.nights > 0 { parts.append(Fmt.plural(row.nights, "night").uppercased()) }
+        if stop.cost > 0 { parts.append(Fmt.money(stop.cost)) }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if row.startsDay, let day {
-                HStack(spacing: 8) {
-                    Text("DAY \(day.day)")
-                        .font(.caption.weight(.heavy))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Theme.dayColor(day.day), in: Capsule())
-                    Text(Fmt.dayDate(day.date))
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    if day.driveSeconds > 0 {
-                        Text("\(Fmt.shortDuration(day.driveSeconds)) · \(Fmt.miles(day.meters))")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(day.overLimit ? Color.orange : Color.secondary)
-                            .monospacedDigit()
-                    }
-                }
-                .padding(.top, row.index == 0 ? 4 : 16)
-                .padding(.bottom, 8)
+                dayHeader(day)
             }
-
             if row.index > 0 {
-                HStack(spacing: 12) {
-                    VStack(spacing: 3) {
-                        ForEach(0..<3, id: \.self) { _ in
-                            Circle().fill(Theme.dayColor(row.day).opacity(0.55)).frame(width: 4, height: 4)
-                        }
-                    }
-                    .frame(width: 36)
-                    if row.routed {
-                        Label("\(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))\(legName.isEmpty ? "" : " · \(legName)")",
-                              systemImage: "car.fill")
-                            .font(.caption.weight(.medium))
+                drive
+            }
+            if stop.kind == .via {
+                viaLine
+            } else {
+                card
+            }
+        }
+        .background(alignment: .leading) {
+            // The day's line, behind the dots.
+            Rectangle()
+                .fill(color.opacity(0.35))
+                .frame(width: 3)
+                .padding(.leading, (rail - 3) / 2)
+        }
+    }
+
+    private func dayHeader(_ day: DaySummary) -> some View {
+        HStack(spacing: 10) {
+            Text("\(day.day)")
+                .font(.system(size: 14, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white)
+                .frame(width: rail, height: rail)
+                .background(Theme.dayColor(day.day), in: Circle())
+            VStack(alignment: .leading, spacing: 1) {
+                Text(Fmt.dayDate(day.date))
+                    .font(Theme.title(20))
+                Text(day.driveSeconds > 0
+                     ? "Day \(day.day) · \(Fmt.duration(day.driveSeconds)) driving · \(Fmt.miles(day.meters))"
+                     : "Day \(day.day) · no driving")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(day.overLimit ? Color.orange : Color.secondary)
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, row.index == 0 ? 6 : 26)
+        .padding(.bottom, 12)
+    }
+
+    private var drive: some View {
+        HStack(spacing: 8) {
+            Color.clear.frame(width: rail, height: 1)
+            if row.routed {
+                Label("\(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))\(legName.isEmpty ? "" : " · \(legName)")",
+                      systemImage: "car.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if row.routed {
+                Text("Routes")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Theme.accent.opacity(0.13), in: Capsule())
+            }
+        }
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .onTapGesture { onLeg() }
+    }
+
+    private var dot: some View {
+        ZStack {
+            Circle().fill(Color(.systemBackground)).frame(width: 14, height: 14)
+            Circle().stroke(color, lineWidth: 3).frame(width: 11, height: 11)
+        }
+        .frame(width: rail)
+    }
+
+    private var viaLine: some View {
+        HStack(spacing: 8) {
+            dot
+            Image(systemName: stop.kind.symbol)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(stop.name.hasPrefix("Via") ? stop.name : "Via \(stop.name)")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var card: some View {
+        HStack(spacing: 8) {
+            dot
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Image(systemName: stop.kind.symbol)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Theme.color(for: stop.kind))
+                        Text(tagLine)
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
-                            .monospacedDigit()
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 4)
-                    if row.routed {
-                        Text("Routes")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Theme.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Theme.accent.opacity(0.13), in: Capsule())
-                    }
-                }
-                .padding(.vertical, 5)
-                .contentShape(Rectangle())
-                .onTapGesture { onLeg() }
-            }
-
-            HStack(spacing: 12) {
-                KindBadge(kind: stop.kind)
-                VStack(alignment: .leading, spacing: 2) {
                     Text(stop.name)
-                        .font(.body.weight(.semibold))
-                        .lineLimit(1)
-                    Text(subtitle)
+                        .font(.headline)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text(timeLine)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1145,30 +1266,17 @@ struct StopRow: View {
                         Text(advisory.text)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(advisory.good ? Color.green : Color.orange)
-                            .lineLimit(1)
+                            .lineLimit(2)
                     }
                 }
-                Spacer(minLength: 6)
-                if forecast != nil || alertCount > 0 {
-                    WeatherChip(day: forecast, alerts: alertCount)
-                        .contentShape(Rectangle())
-                        .onTapGesture { onWeather() }
-                }
-                if row.nights > 0 {
-                    Image(systemName: "moon.stars.fill")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.color(for: .lodging))
-                }
-                if stop.cost > 0 {
-                    Text(Fmt.money(stop.cost))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 4)
+                StopPhoto(stop: stop, forecast: forecast, alertCount: alertCount, onWeather: onWeather)
             }
-            .padding(.vertical, 4)
+            .padding(.leading, 14)
+            .padding(.trailing, 10)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.07), radius: 7, y: 3)
         }
     }
 }
