@@ -12,6 +12,7 @@ final class TripStore {
 
     @ObservationIgnored private var pending: Set<UUID> = []
     @ObservationIgnored private var pendingForce: Set<UUID> = []
+    @ObservationIgnored private var pendingReset: Set<UUID> = []
     @ObservationIgnored private let fileURL: URL
     @ObservationIgnored private let defaultsKey = "defaultTripSettings"
 
@@ -133,25 +134,42 @@ final class TripStore {
 
     // MARK: Routing
 
-    /// Fetch any legs the trip is missing. `force` re-fetches every leg.
-    func route(_ id: UUID, force: Bool = false) {
-        Task { await routeNow(id, force: force) }
+    /// Fetch any legs the trip is missing. `force` re-fetches every leg except
+    /// routes the traveler picked by hand; `resetChoices` re-fetches those too.
+    func route(_ id: UUID, force: Bool = false, resetChoices: Bool = false) {
+        Task { await routeNow(id, force: force, resetChoices: resetChoices) }
     }
 
-    func routeNow(_ id: UUID, force: Bool = false) async {
+    /// Use a route the traveler chose for one leg.
+    func setLeg(_ id: UUID, leg: Leg) {
+        guard let index = trips.firstIndex(where: { $0.id == id }) else { return }
+        var chosen = leg
+        chosen.picked = true
+        chosen.estimated = false
+        trips[index].legs.removeAll { $0.from.isSame(leg.from) && $0.to.isSame(leg.to) }
+        trips[index].legs.append(chosen)
+        trips[index].updatedAt = Date()
+        save()
+    }
+
+    func routeNow(_ id: UUID, force: Bool = false, resetChoices: Bool = false) async {
         if routing.contains(id) {
             // A pass is already running; ask it to go round again when it finishes.
             pending.insert(id)
             if force { pendingForce.insert(id) }
+            if resetChoices { pendingReset.insert(id) }
             return
         }
         routing.insert(id)
         var forceThisPass = force
+        var resetThisPass = resetChoices
         repeat {
             pending.remove(id)
             if pendingForce.remove(id) != nil { forceThisPass = true }
-            await routePass(id, force: forceThisPass)
+            if pendingReset.remove(id) != nil { resetThisPass = true }
+            await routePass(id, force: forceThisPass || resetThisPass, resetChoices: resetThisPass)
             forceThisPass = false
+            resetThisPass = false
         } while pending.contains(id)
         routing.remove(id)
 
@@ -161,12 +179,16 @@ final class TripStore {
         }
     }
 
-    private func routePass(_ id: UUID, force: Bool) async {
+    private func routePass(_ id: UUID, force: Bool, resetChoices: Bool) async {
         guard let snapshot = trip(id), snapshot.stops.count >= 2 else { return }
         for i in snapshot.stops.indices.dropFirst() {
             let a = snapshot.stops[i - 1].coordinate
             let b = snapshot.stops[i].coordinate
-            if !force, let existing = trip(id)?.leg(from: a, to: b), !existing.estimated { continue }
+            if let existing = trip(id)?.leg(from: a, to: b) {
+                if !force && !existing.estimated { continue }
+                // A hand-picked route survives a refresh.
+                if existing.picked && !resetChoices { continue }
+            }
 
             let leg = await RouteService.leg(from: a, to: b, settings: snapshot.settings)
 

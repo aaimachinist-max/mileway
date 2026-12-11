@@ -384,7 +384,7 @@ struct TripSettingsSheet: View {
             t.theme = theme
             if !trimmed.isEmpty { t.name = trimmed }
         }
-        if roadsChanged { store.route(tripID, force: true) }
+        if roadsChanged { store.route(tripID, force: true, resetChoices: true) }
         dismiss()
     }
 }
@@ -479,6 +479,9 @@ struct StopEditorSheet: View {
                     }
                     Picker("Type", selection: kindBinding) {
                         Label("Stop", systemImage: StopKind.waypoint.symbol).tag(StopKind.waypoint)
+                        if draft.kind == .via {
+                            Label(StopKind.via.label, systemImage: StopKind.via.symbol).tag(StopKind.via)
+                        }
                         ForEach(StopKind.explorable, id: \.self) { kind in
                             Label(kind.label, systemImage: kind.symbol).tag(kind)
                         }

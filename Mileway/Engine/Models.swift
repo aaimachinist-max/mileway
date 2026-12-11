@@ -16,6 +16,8 @@ struct Coordinate: Codable, Hashable, Sendable {
 enum StopKind: String, Codable, CaseIterable, Sendable {
     case start, waypoint, destination
     case fuel, food, coffee, lodging, attraction, park, playground, rest, charging, scenic
+    /// A point the route is pulled through, with no stop made there.
+    case via
 
     /// Kinds whose label follows the stop's position in the trip.
     var isPositional: Bool { self == .start || self == .waypoint || self == .destination }
@@ -35,6 +37,7 @@ enum StopKind: String, Codable, CaseIterable, Sendable {
         case .rest: return "Rest area"
         case .charging: return "EV charging"
         case .scenic: return "Scenic view"
+        case .via: return "Route through"
         }
     }
 
@@ -54,13 +57,14 @@ enum StopKind: String, Codable, CaseIterable, Sendable {
         case .rest: return "figure.walk"
         case .charging: return "bolt.car.fill"
         case .scenic: return "binoculars.fill"
+        case .via: return "arrow.triangle.turn.up.right.diamond.fill"
         }
     }
 
     /// What to type into a map search to find this kind of place.
     var searchQuery: String {
         switch self {
-        case .start, .waypoint, .destination: return "point of interest"
+        case .start, .waypoint, .destination, .via: return "point of interest"
         case .fuel: return "gas station"
         case .food: return "restaurant"
         case .coffee: return "coffee shop"
@@ -76,7 +80,7 @@ enum StopKind: String, Codable, CaseIterable, Sendable {
 
     var defaultDwellMinutes: Int {
         switch self {
-        case .start, .destination: return 0
+        case .start, .destination, .via: return 0
         case .waypoint: return 30
         case .fuel: return 10
         case .food: return 45
@@ -121,6 +125,26 @@ struct Leg: Codable, Hashable, Sendable {
     var path: [Coordinate]
     /// True when no real route was available (offline) and this is a straight-line guess.
     var estimated: Bool = false
+    /// The road name Apple gives the route, such as "I-75 N".
+    var name: String = ""
+    /// True when the traveler chose this route over the default one.
+    var picked: Bool = false
+}
+
+extension Leg {
+    // Decoded by hand so trips saved by earlier versions (without the newer
+    // fields) still open.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        from = try c.decode(Coordinate.self, forKey: .from)
+        to = try c.decode(Coordinate.self, forKey: .to)
+        meters = try c.decode(Double.self, forKey: .meters)
+        seconds = try c.decode(Double.self, forKey: .seconds)
+        path = try c.decode([Coordinate].self, forKey: .path)
+        estimated = try c.decodeIfPresent(Bool.self, forKey: .estimated) ?? false
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        picked = try c.decodeIfPresent(Bool.self, forKey: .picked) ?? false
+    }
 }
 
 struct TripSettings: Codable, Hashable, Sendable {

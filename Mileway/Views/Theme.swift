@@ -48,6 +48,7 @@ enum Theme {
         case .rest: return Color(red: 0.30, green: 0.52, blue: 0.70)
         case .charging: return Color(red: 0.14, green: 0.70, blue: 0.40)
         case .scenic: return Color(red: 0.56, green: 0.36, blue: 0.80)
+        case .via: return Color(red: 0.36, green: 0.42, blue: 0.52)
         }
     }
 

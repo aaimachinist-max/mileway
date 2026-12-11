@@ -107,6 +107,11 @@ struct TripView: View {
     @State private var showAssistant = false
     @State private var showMapSearch = false
     @State private var sharedFile: SharedTripFile?
+    @State private var routeChoice: RouteChoice?
+    @State private var routeOptions: [Leg] = []
+    @State private var routeOptionsLoading = false
+    @State private var steering = false
+    @State private var mapCenter: Coordinate?
     @AppStorage("mapKind") private var mapKind = "standard"
     @AppStorage("mapTraffic") private var mapTraffic = false
     @State private var tappedFeature: MapFeature?
@@ -151,6 +156,10 @@ struct TripView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                         .padding(.trailing, 14)
                         .padding(.bottom, panelHeight + 14)
+                }
+
+                if steering {
+                    steerOverlay(visibleHeight: total - min(panelHeight, total * 0.5))
                 }
 
                 topOverlay
@@ -199,6 +208,17 @@ struct TripView: View {
         }
         .sheet(item: $sharedFile) { file in
             SendTripSheet(file: file)
+        }
+        .sheet(item: $routeChoice, onDismiss: { routeOptions = [] }) { choice in
+            RouteOptionsSheet(choice: choice, options: routeOptions, loading: routeOptionsLoading,
+                              current: store.trip(tripID)?.leg(from: choice.from.coordinate, to: choice.to.coordinate)) { leg in
+                store.setLeg(tripID, leg: leg)
+                haptic += 1
+                routeChoice = nil
+                withAnimation { camera = .automatic }
+            }
+            .presentationDetents([.fraction(0.42), .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.42)))
         }
         .sheet(isPresented: $showSmartPlan) {
             SmartPlanSheet(tripID: tripID)
@@ -250,7 +270,17 @@ struct TripView: View {
             searched = [p]
         }
 
+        let options = routeOptions.enumerated().map {
+            LegLine(id: 10_000 + $0.offset, coordinates: $0.element.path.map(\.cl), color: Color.gray, dashed: false)
+        }
+        let optionStyle = StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
+
         return Map(position: $camera, selection: featureBinding) {
+            // Other routes on offer while the traveler is choosing one.
+            ForEach(options) { line in
+                MapPolyline(coordinates: line.coordinates)
+                    .stroke(Color.gray.opacity(0.75), style: optionStyle)
+            }
             ForEach(lines) { line in
                 MapPolyline(coordinates: line.coordinates)
                     .stroke(line.dashed ? Color.clear : Color.white, style: casing)
@@ -284,6 +314,9 @@ struct TripView: View {
         // Shops, restaurants, parks and other places on the map can be tapped, as in Apple Maps.
         .mapFeatureSelectionDisabled { feature in
             feature.kind != MapFeature.FeatureKind.pointOfInterest
+        }
+        .onMapCameraChange(frequency: .onEnd) { context in
+            mapCenter = Coordinate(context.region.center)
         }
         .mapControls {
             MapCompass()
@@ -353,6 +386,18 @@ struct TripView: View {
             }
             .accessibilityLabel("Ask Mileway")
             Button {
+                withAnimation { steering.toggle() }
+                if steering && detent == .full { detent = .half }
+            } label: {
+                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(steering ? Color.white : Theme.accent)
+                    .frame(width: 42, height: 42)
+                    .background(steering ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.regularMaterial), in: Circle())
+                    .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+            }
+            .accessibilityLabel("Route through a point on the map")
+            Button {
                 withAnimation { camera = .automatic }
             } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -362,6 +407,56 @@ struct TripView: View {
                     .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
             }
             .accessibilityLabel("Show the whole route")
+        }
+    }
+
+    /// A crosshair over the middle of the visible map and a button that bends
+    /// the route through the point under it.
+    private func steerOverlay(visibleHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Circle().stroke(Color.white, lineWidth: 5).frame(width: 30, height: 30)
+                Circle().stroke(Theme.accent, lineWidth: 3).frame(width: 30, height: 30)
+                Circle().fill(Theme.accent).frame(width: 7, height: 7)
+            }
+            .shadow(color: .black.opacity(0.3), radius: 3, y: 1)
+            .frame(height: visibleHeight)
+            .allowsHitTesting(false)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .top) {
+            VStack(spacing: 8) {
+                Text("Move the map so the circle sits on the road or town you want to go through")
+                    .font(.footnote.weight(.medium))
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 10) {
+                    Button {
+                        withAnimation { steering = false }
+                    } label: {
+                        Text("Done")
+                            .font(.subheadline.weight(.bold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    Button {
+                        routeThroughCenter()
+                    } label: {
+                        Label("Route through here", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.subheadline.weight(.bold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .foregroundStyle(.white)
+                            .background(Theme.accent, in: Capsule())
+                    }
+                }
+            }
+            .padding(14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+            .padding(.horizontal, 14)
+            .padding(.top, 60)
         }
     }
 
@@ -502,6 +597,7 @@ struct TripView: View {
                     onAdd: { showAddStop = true },
                     onSmart: { showSmartPlan = true },
                     onAsk: { showAssistant = true },
+                    onLeg: { index in openRouteChoice(index) },
                     onMove: { source, destination in
                         store.update(tripID) { $0.stops.move(fromOffsets: source, toOffset: destination) }
                         store.route(tripID)
@@ -639,6 +735,46 @@ struct TripView: View {
         }
     }
 
+    /// Show every route Apple Maps offers for the drive into stop `index`.
+    private func openRouteChoice(_ index: Int) {
+        guard let trip = store.trip(tripID), index > 0, index < trip.stops.count else { return }
+        let from = trip.stops[index - 1], to = trip.stops[index]
+        routeOptions = []
+        routeOptionsLoading = true
+        steering = false
+        detent = .peek
+        routeChoice = RouteChoice(from: from, to: to)
+        // Frame the two ends of this drive.
+        let midLat = (from.coordinate.lat + to.coordinate.lat) / 2
+        let midLon = (from.coordinate.lon + to.coordinate.lon) / 2
+        let span = max(8_000, Geo.distance(from.coordinate, to.coordinate) * 1.5)
+        withAnimation {
+            camera = .region(MKCoordinateRegion(center: Coordinate(lat: midLat, lon: midLon).cl, latitudinalMeters: span, longitudinalMeters: span))
+        }
+        Task {
+            let found = await RouteService.alternatives(from: from.coordinate, to: to.coordinate, settings: trip.settings)
+            routeOptionsLoading = false
+            // Ignore the answer if the sheet was closed or another drive was opened meanwhile.
+            if routeChoice?.to.id == to.id { routeOptions = found }
+        }
+    }
+
+    /// Bend the route through the point under the crosshair.
+    private func routeThroughCenter() {
+        guard let center = mapCenter else {
+            withAnimation { notice = "Move the map a little first, then try again" }
+            return
+        }
+        Task {
+            let described = await LocationService.describe(center)
+            var stop = Stop(name: "Via point", coordinate: center, kind: .via)
+            if described.name != "Current location" { stop.name = "Via \(described.name)" }
+            store.addStop(stop, to: tripID)
+            haptic += 1
+            withAnimation { notice = "Route now goes through \(stop.name.replacingOccurrences(of: "Via ", with: ""))" }
+        }
+    }
+
     private func optimize() {
         guard let trip = store.trip(tripID) else { return }
         let better = Optimizer.optimized(trip.stops)
@@ -664,6 +800,7 @@ struct PlanTab: View {
     let onAdd: () -> Void
     let onSmart: () -> Void
     let onAsk: () -> Void
+    let onLeg: (Int) -> Void
     let onMove: (IndexSet, Int) -> Void
     let onDelete: (IndexSet) -> Void
     let onRefresh: () -> Void
@@ -745,7 +882,9 @@ struct PlanTab: View {
 
             ForEach(itinerary.rows) { row in
                 StopRow(stop: trip.stops[row.index], row: row, day: itinerary.day(row.day),
-                        isLast: row.index == trip.stops.count - 1, routing: routing)
+                        isLast: row.index == trip.stops.count - 1, routing: routing,
+                        legName: trip.legInto(row.index)?.name ?? "",
+                        onLeg: { onLeg(row.index) })
                     .contentShape(Rectangle())
                     .onTapGesture { onSelect(trip.stops[row.index]) }
                     .plainRow(top: 0, bottom: 0)
@@ -783,6 +922,8 @@ struct StopRow: View {
     let day: DaySummary?
     let isLast: Bool
     let routing: Bool
+    var legName: String = ""
+    var onLeg: () -> Void = {}
 
     private var subtitle: String {
         if row.index == 0 {
@@ -834,15 +975,26 @@ struct StopRow: View {
                     }
                     .frame(width: 36)
                     if row.routed {
-                        Label("\(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))",
+                        Label("\(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))\(legName.isEmpty ? "" : " · \(legName)")",
                               systemImage: "car.fill")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
+                            .lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
+                    if row.routed {
+                        Text("Routes")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Theme.accent.opacity(0.13), in: Capsule())
+                    }
                 }
                 .padding(.vertical, 5)
+                .contentShape(Rectangle())
+                .onTapGesture { onLeg() }
             }
 
             HStack(spacing: 12) {
@@ -987,5 +1139,95 @@ struct ExploreTab: View {
         parts.append(place.detourMinutes <= 1 ? "on your route" : "about \(place.detourMinutes) min detour")
         if !place.locality.isEmpty { parts.append(place.locality) }
         return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Route options
+
+struct RouteChoice: Identifiable {
+    let id = UUID()
+    let from: Stop
+    let to: Stop
+}
+
+/// Lists the routes Apple Maps offers for one drive and lets the traveler pick.
+struct RouteOptionsSheet: View {
+    let choice: RouteChoice
+    let options: [Leg]
+    let loading: Bool
+    let current: Leg?
+    let onPick: (Leg) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private func isCurrent(_ leg: Leg) -> Bool {
+        guard let current else { return false }
+        return abs(current.meters - leg.meters) < 200 && abs(current.seconds - leg.seconds) < 90
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if loading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Finding routes…").foregroundStyle(.secondary)
+                    }
+                } else if options.isEmpty {
+                    Label("No routes could be loaded. Check your connection and try again.", systemImage: "wifi.slash")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    let fastest = options.map(\.seconds).min() ?? 0
+                    ForEach(Array(options.enumerated()), id: \.offset) { _, leg in
+                        Button {
+                            onPick(leg)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(leg.name.isEmpty ? "Route" : "via \(leg.name)")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
+                                    Text("\(Fmt.duration(leg.seconds)) · \(Fmt.miles(leg.meters))")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                                Spacer(minLength: 6)
+                                if leg.seconds - fastest < 60 {
+                                    Text("Fastest")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.green)
+                                } else {
+                                    Text("+\(Fmt.duration(leg.seconds - fastest))")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.orange)
+                                }
+                                if isCurrent(leg) {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.accent)
+                                }
+                            }
+                        }
+                    }
+                    if options.count == 1 {
+                        Text("Apple Maps offers only one route for this drive.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Text("Want a road that isn't listed? Close this and use the Route through button on the map to pull the route through any point.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("\(choice.from.name) to \(choice.to.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
     }
 }

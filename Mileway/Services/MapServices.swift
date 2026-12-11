@@ -33,15 +33,7 @@ enum RouteService {
             do {
                 let response = try await MKDirections(request: request).calculate()
                 guard let route = response.routes.first else { break }
-                let count = route.polyline.pointCount
-                var coords = [CLLocationCoordinate2D](repeating: CLLocationCoordinate2D(latitude: 0, longitude: 0), count: count)
-                route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
-                let raw = coords.map { Coordinate($0) }
-                let path = await Task.detached(priority: .userInitiated) {
-                    Geo.simplify(raw, toleranceMeters: 35)
-                }.value
-                return Leg(from: from, to: to, meters: route.distance, seconds: route.expectedTravelTime,
-                           path: path.count >= 2 ? path : [from, to])
+                return await leg(from: from, to: to, route: route)
             } catch {
                 // Apple Maps limits how fast an app may ask. Wait once, then try again.
                 let throttled = (error as? MKError)?.code == .loadingThrottled
@@ -53,6 +45,36 @@ enum RouteService {
             }
         }
         return estimate(from: from, to: to)
+    }
+
+    private static func leg(from: Coordinate, to: Coordinate, route: MKRoute) async -> Leg {
+        let count = route.polyline.pointCount
+        var coords = [CLLocationCoordinate2D](repeating: CLLocationCoordinate2D(latitude: 0, longitude: 0), count: count)
+        route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
+        let raw = coords.map { Coordinate($0) }
+        let path = await Task.detached(priority: .userInitiated) {
+            Geo.simplify(raw, toleranceMeters: 35)
+        }.value
+        return Leg(from: from, to: to, meters: route.distance, seconds: route.expectedTravelTime,
+                   path: path.count >= 2 ? path : [from, to], name: route.name)
+    }
+
+    /// Every route Apple Maps offers between two points (usually up to three),
+    /// fastest first. Empty when offline.
+    static func alternatives(from: Coordinate, to: Coordinate, settings: TripSettings) async -> [Leg] {
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: from.cl))
+        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: to.cl))
+        request.transportType = .automobile
+        request.requestsAlternateRoutes = true
+        request.tollPreference = settings.avoidTolls ? .avoid : .any
+        request.highwayPreference = settings.avoidHighways ? .avoid : .any
+        guard let response = try? await MKDirections(request: request).calculate() else { return [] }
+        var legs: [Leg] = []
+        for route in response.routes {
+            legs.append(await leg(from: from, to: to, route: route))
+        }
+        return legs.sorted { $0.seconds < $1.seconds }
     }
 
     /// Roads are usually about 25% longer than the straight line; assume 55 mph.

@@ -405,6 +405,21 @@ do {
     check(b.anchor == .mile(120), "model mile: \(b)")
 }
 
+// MARK: Older saved data
+
+do {
+    // A leg exactly as build 1 saved it, before route names and picked routes existed.
+    let old = #"{"from":{"lat":33.749,"lon":-84.388},"to":{"lat":36.1627,"lon":-86.7816},"meters":400000,"seconds":14000,"path":[{"lat":33.749,"lon":-84.388},{"lat":36.1627,"lon":-86.7816}],"estimated":false}"#
+    let leg = try? JSONDecoder().decode(Leg.self, from: Data(old.utf8))
+    check(leg != nil && leg?.name == "" && leg?.picked == false && leg?.meters == 400000, "legs saved by the first build still open")
+    var newer = leg!
+    newer.name = "I-75 N"
+    newer.picked = true
+    let back = try! JSONDecoder().decode(Leg.self, from: try! JSONEncoder().encode(newer))
+    check(back == newer, "route name and choice are saved")
+    check(StopKind.via.defaultDwellMinutes == 0 && !StopKind.via.isPositional && !StopKind.explorable.contains(.via), "a route-through point is not a real stop")
+}
+
 // MARK: Sharing a trip
 
 do {
