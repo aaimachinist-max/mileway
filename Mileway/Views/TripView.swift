@@ -1,0 +1,809 @@
+import SwiftUI
+import MapKit
+
+// MARK: - Sliding panel
+
+enum PanelDetent: Hashable {
+    case peek, half, full
+
+    func height(in total: CGFloat) -> CGFloat {
+        switch self {
+        case .peek: return 150
+        case .half: return max(300, total * 0.5)
+        case .full: return max(320, total - 6)
+        }
+    }
+}
+
+/// A card that slides up over the map. Drag the top area to resize it.
+struct BottomPanel<Header: View, Content: View>: View {
+    @Binding var detent: PanelDetent
+    let total: CGFloat
+    @ViewBuilder var header: () -> Header
+    @ViewBuilder var content: () -> Content
+    @GestureState private var drag: CGFloat = 0
+
+    var body: some View {
+        let base = detent.height(in: total)
+        let height = min(max(320, total - 6), max(110, base - drag))
+
+        VStack(spacing: 0) {
+            VStack(spacing: 10) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.25))
+                    .frame(width: 40, height: 5)
+                    .padding(.top, 8)
+                header()
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($drag) { value, state, _ in
+                        state = value.translation.height
+                    }
+                    .onEnded { value in
+                        let target = base - value.predictedEndTranslation.height
+                        let options: [PanelDetent] = [.peek, .half, .full]
+                        let nearest = options.min { a, b in
+                            abs(a.height(in: total) - target) < abs(b.height(in: total) - target)
+                        }
+                        detent = nearest ?? .half
+                    }
+            )
+
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .clipped()
+        }
+        .frame(height: height, alignment: .top)
+        .background {
+            UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26, style: .continuous)
+                .fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.16), radius: 16, y: -3)
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .animation(.spring(response: 0.36, dampingFraction: 0.86), value: detent)
+        .animation(.spring(response: 0.3, dampingFraction: 0.9), value: drag == 0)
+    }
+}
+
+enum PlannerTab: String, CaseIterable, Identifiable {
+    case plan = "Plan"
+    case explore = "Explore"
+    case budget = "Budget"
+    var id: String { rawValue }
+}
+
+struct LegLine: Identifiable {
+    let id: Int
+    let coordinates: [CLLocationCoordinate2D]
+    let color: Color
+    let dashed: Bool
+}
+
+struct StopMark: Identifiable {
+    let stop: Stop
+    let number: Int
+    var id: UUID { stop.id }
+}
+
+// MARK: - Trip planner
+
+struct TripView: View {
+    let tripID: UUID
+
+    @Environment(TripStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    @State private var camera: MapCameraPosition = .automatic
+    @State private var detent: PanelDetent = .half
+    @State private var tab: PlannerTab = .plan
+    @State private var editingStop: Stop?
+    @State private var showAddStop = false
+    @State private var showSettings = false
+    @State private var showSmartPlan = false
+    @State private var confirmDelete = false
+    @State private var exploreKind: StopKind?
+    @State private var exploreResults: [Place] = []
+    @State private var exploring = false
+    @State private var exploreTask: Task<Void, Never>?
+    @State private var selectedPlace: Place?
+    @State private var addedPlaceIDs: Set<UUID> = []
+    @State private var notice: String?
+    @State private var haptic = 0
+
+    var body: some View {
+        Group {
+            if let trip = store.trip(tripID) {
+                planner(trip)
+            } else {
+                ContentUnavailableView("This trip was deleted", systemImage: "trash")
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func planner(_ trip: Trip) -> some View {
+        let itinerary = ItineraryBuilder.build(trip)
+        let cost = CostBreakdown.compute(trip, itinerary: itinerary)
+
+        return GeometryReader { geo in
+            let total = geo.size.height
+            let panelHeight = detent.height(in: total)
+
+            ZStack(alignment: .bottom) {
+                mapLayer(trip, itinerary)
+                    .safeAreaPadding(.bottom, min(panelHeight, total * 0.5))
+                    .ignoresSafeArea()
+
+                if detent != .full {
+                    mapButtons
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, panelHeight + 14)
+                }
+
+                topOverlay
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+
+                BottomPanel(detent: $detent, total: total) {
+                    header(trip, itinerary, cost)
+                } content: {
+                    tabContent(trip, itinerary, cost)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
+        }
+        .navigationTitle(trip.name)
+        .toolbar { menu(trip) }
+        .sensoryFeedback(.success, trigger: haptic)
+        .onChange(of: tab) { _, _ in
+            if detent == .peek { detent = .half }
+        }
+        .task(id: notice) {
+            guard notice != nil else { return }
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !Task.isCancelled { withAnimation { notice = nil } }
+        }
+        .onDisappear { exploreTask?.cancel() }
+        .sheet(item: $editingStop) { stop in
+            StopEditorSheet(tripID: tripID, stop: stop)
+        }
+        .sheet(isPresented: $showAddStop) {
+            PlaceSearchSheet(title: "Add a stop", near: trip.stops.last?.coordinate) { place in
+                store.addStop(place.asStop(), to: tripID)
+                haptic += 1
+                withAnimation { camera = .automatic }
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            TripSettingsSheet(tripID: tripID)
+        }
+        .sheet(isPresented: $showSmartPlan) {
+            SmartPlanSheet(tripID: tripID)
+        }
+        .confirmationDialog("Delete this trip?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete \(trip.name)", role: .destructive) {
+                store.delete(tripID)
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    // MARK: Map
+
+    private func legLines(_ trip: Trip, _ itinerary: Itinerary) -> [LegLine] {
+        var lines: [LegLine] = []
+        for i in trip.stops.indices.dropFirst() {
+            let day = i < itinerary.rows.count ? itinerary.rows[i].day : 1
+            if let leg = trip.legInto(i) {
+                lines.append(LegLine(id: i, coordinates: leg.path.map(\.cl), color: Theme.dayColor(day), dashed: leg.estimated))
+            } else {
+                // Not routed yet: show a straight dashed link so the order is still visible.
+                lines.append(LegLine(id: i, coordinates: [trip.stops[i - 1].coordinate.cl, trip.stops[i].coordinate.cl],
+                                     color: Color.gray, dashed: true))
+            }
+        }
+        return lines
+    }
+
+    private func mapLayer(_ trip: Trip, _ itinerary: Itinerary) -> some View {
+        let lines = legLines(trip, itinerary)
+        let marks = trip.stops.enumerated().map { StopMark(stop: $0.element, number: $0.offset + 1) }
+        let solid = StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
+        let dashed = StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round, dash: [2, 9])
+        let casing = StrokeStyle(lineWidth: 9, lineCap: .round, lineJoin: .round)
+
+        return Map(position: $camera) {
+            ForEach(lines) { line in
+                MapPolyline(coordinates: line.coordinates)
+                    .stroke(line.dashed ? Color.clear : Color.white, style: casing)
+                MapPolyline(coordinates: line.coordinates)
+                    .stroke(line.color, style: line.dashed ? dashed : solid)
+            }
+            ForEach(exploreResults) { place in
+                Annotation(place.name, coordinate: place.coordinate.cl) {
+                    PlaceDot(kind: place.kind, selected: selectedPlace?.id == place.id)
+                        .onTapGesture {
+                            withAnimation { selectedPlace = place }
+                        }
+                }
+                .annotationTitles(.hidden)
+            }
+            ForEach(marks) { mark in
+                Annotation(mark.stop.name, coordinate: mark.stop.coordinate.cl, anchor: .bottom) {
+                    StopPin(kind: mark.stop.kind, number: mark.number)
+                        .onTapGesture { editingStop = mark.stop }
+                }
+            }
+            UserAnnotation()
+        }
+        .mapStyle(.standard(elevation: .realistic))
+        .mapControls {
+            MapCompass()
+            MapScaleView()
+        }
+    }
+
+    private var mapButtons: some View {
+        Button {
+            withAnimation { camera = .automatic }
+        } label: {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 42, height: 42)
+                .background(.regularMaterial, in: Circle())
+                .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+        }
+        .accessibilityLabel("Show the whole route")
+    }
+
+    @ViewBuilder
+    private var topOverlay: some View {
+        VStack(spacing: 8) {
+            if let notice {
+                Text(notice)
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let place = selectedPlace {
+                HStack(spacing: 12) {
+                    KindBadge(kind: place.kind, size: 38)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(place.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text(placeDetail(place)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    if addedPlaceIDs.contains(place.id) {
+                        Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(.green)
+                    } else {
+                        Button {
+                            add(place)
+                        } label: {
+                            Text("Add")
+                                .font(.subheadline.weight(.bold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .foregroundStyle(.white)
+                                .background(Theme.accent, in: Capsule())
+                        }
+                    }
+                    Button {
+                        withAnimation { selectedPlace = nil }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+    }
+
+    private func placeDetail(_ place: Place) -> String {
+        var parts = ["Mile \(Int(Geo.miles(place.routeMeters)))"]
+        parts.append(place.detourMinutes <= 1 ? "right on your route" : "about \(place.detourMinutes) min detour")
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: Panel
+
+    private func header(_ trip: Trip, _ itinerary: Itinerary, _ cost: CostBreakdown) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                StatPill(symbol: "road.lanes", text: Fmt.miles(itinerary.totalMeters))
+                StatPill(symbol: "clock.fill", text: Fmt.shortDuration(itinerary.totalSeconds))
+                StatPill(symbol: "sun.max.fill", text: Fmt.plural(itinerary.dayCount, "day"))
+                StatPill(symbol: "dollarsign.circle.fill", text: Fmt.money(cost.total))
+                if store.isRouting(tripID) {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            Picker("View", selection: $tab) {
+                ForEach(PlannerTab.allCases) { t in
+                    Text(t.rawValue).tag(t)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private func tabContent(_ trip: Trip, _ itinerary: Itinerary, _ cost: CostBreakdown) -> some View {
+        switch tab {
+        case .plan:
+            PlanTab(trip: trip, itinerary: itinerary, routing: store.isRouting(tripID),
+                    onSelect: { editingStop = $0 },
+                    onAdd: { showAddStop = true },
+                    onSmart: { showSmartPlan = true },
+                    onMove: { source, destination in
+                        store.update(tripID) { $0.stops.move(fromOffsets: source, toOffset: destination) }
+                        store.route(tripID)
+                    },
+                    onDelete: { offsets in
+                        store.update(tripID) { $0.stops.remove(atOffsets: offsets) }
+                        store.route(tripID)
+                    },
+                    onRefresh: { store.route(tripID, force: true) })
+        case .explore:
+            ExploreTab(selectedKind: exploreKind, results: exploreResults, searching: exploring,
+                       added: addedPlaceIDs, selectedID: selectedPlace?.id,
+                       hasRoute: itinerary.totalMeters > 0,
+                       onKind: { explore($0) },
+                       onAdd: { add($0) },
+                       onFocus: { focus($0) })
+        case .budget:
+            BudgetTab(trip: trip, itinerary: itinerary, cost: cost,
+                      onSettings: { showSettings = true },
+                      onAddExtra: { label, amount in
+                          store.update(tripID) { $0.extras.append(ExtraCost(label: label, amount: amount)) }
+                      },
+                      onDeleteExtra: { id in
+                          store.update(tripID) { t in t.extras.removeAll { $0.id == id } }
+                      })
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func menu(_ trip: Trip) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button {
+                    showSettings = true
+                } label: {
+                    Label("Trip settings", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    optimize()
+                } label: {
+                    Label("Shorten stop order", systemImage: "wand.and.stars")
+                }
+                .disabled(trip.stops.count < 4)
+                Button {
+                    store.update(tripID) { $0.stops.reverse() }
+                    store.route(tripID)
+                } label: {
+                    Label("Reverse route", systemImage: "arrow.up.arrow.down")
+                }
+                .disabled(trip.stops.count < 2)
+                Button {
+                    store.route(tripID, force: true)
+                } label: {
+                    Label("Refresh route", systemImage: "arrow.clockwise")
+                }
+                Divider()
+                ShareLink(item: Export.text(trip)) {
+                    Label("Share itinerary", systemImage: "square.and.arrow.up")
+                }
+                if let url = Export.googleMapsURL(trip) {
+                    Button {
+                        openURL(url)
+                    } label: {
+                        Label("Open in Google Maps", systemImage: "map")
+                    }
+                }
+                Divider()
+                Button {
+                    store.duplicate(tripID)
+                    notice = "Copy saved to your trips"
+                } label: {
+                    Label("Duplicate trip", systemImage: "plus.square.on.square")
+                }
+                Button(role: .destructive) {
+                    confirmDelete = true
+                } label: {
+                    Label("Delete trip", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+        }
+    }
+
+    // MARK: Actions
+
+    private func add(_ place: Place) {
+        store.addStop(place.asStop(), to: tripID)
+        addedPlaceIDs.insert(place.id)
+        haptic += 1
+    }
+
+    private func focus(_ place: Place) {
+        if detent == .full { detent = .half }
+        withAnimation {
+            selectedPlace = place
+            camera = .region(MKCoordinateRegion(center: place.coordinate.cl, latitudinalMeters: 9_000, longitudinalMeters: 9_000))
+        }
+    }
+
+    private func explore(_ kind: StopKind) {
+        exploreTask?.cancel()
+        selectedPlace = nil
+        exploreResults = []
+        if exploreKind == kind {
+            // Tapping the active chip clears the search.
+            exploreKind = nil
+            exploring = false
+            return
+        }
+        guard let trip = store.trip(tripID) else { return }
+        let line = RouteLine(trip: trip)
+        guard !line.isEmpty else {
+            notice = "The route is still loading. Try again in a moment."
+            return
+        }
+        exploreKind = kind
+        exploring = true
+        exploreTask = Task {
+            await PlaceSearch.alongRoute(kind: kind, line: line) { places in
+                exploreResults = places
+            }
+            if !Task.isCancelled { exploring = false }
+        }
+    }
+
+    private func optimize() {
+        guard let trip = store.trip(tripID) else { return }
+        let better = Optimizer.optimized(trip.stops)
+        if better.map(\.id) == trip.stops.map(\.id) {
+            withAnimation { notice = "Your stops are already in a short order" }
+            return
+        }
+        let saved = Optimizer.pathLength(trip.stops) - Optimizer.pathLength(better)
+        store.update(tripID) { $0.stops = better }
+        store.route(tripID)
+        haptic += 1
+        withAnimation { notice = "Reordered. Roughly \(Fmt.miles(saved)) shorter." }
+    }
+}
+
+// MARK: - Plan tab
+
+struct PlanTab: View {
+    let trip: Trip
+    let itinerary: Itinerary
+    let routing: Bool
+    let onSelect: (Stop) -> Void
+    let onAdd: () -> Void
+    let onSmart: () -> Void
+    let onMove: (IndexSet, Int) -> Void
+    let onDelete: (IndexSet) -> Void
+    let onRefresh: () -> Void
+
+    var body: some View {
+        List {
+            HStack(spacing: 10) {
+                Button(action: onAdd) {
+                    Label("Add stop", systemImage: "plus")
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .foregroundStyle(.white)
+                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(CardPressStyle())
+                Button(action: onSmart) {
+                    Label("Smart plan", systemImage: "sparkles")
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .foregroundStyle(Theme.accent)
+                        .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(CardPressStyle())
+            }
+            .plainRow(top: 2, bottom: 8)
+
+            if !routing && (itinerary.hasEstimates || itinerary.missingLegs > 0) {
+                Button(action: onRefresh) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.slash").foregroundStyle(.orange)
+                        Text("Some drive times are estimates because the route couldn't be loaded. Tap to try again.")
+                            .font(.footnote)
+                            .foregroundStyle(Color.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .plainRow(top: 0, bottom: 8)
+            }
+
+            ForEach(itinerary.longDays) { day in
+                Button(action: onSmart) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                        Text("Day \(day.day) has \(Fmt.duration(day.driveSeconds)) of driving. Smart plan can split it with an overnight stop.")
+                            .font(.footnote)
+                            .foregroundStyle(Color.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .plainRow(top: 0, bottom: 8)
+            }
+
+            ForEach(itinerary.rows) { row in
+                StopRow(stop: trip.stops[row.index], row: row, day: itinerary.day(row.day),
+                        isLast: row.index == trip.stops.count - 1, routing: routing)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onSelect(trip.stops[row.index]) }
+                    .plainRow(top: 0, bottom: 0)
+            }
+            .onMove(perform: onMove)
+            .onDelete(perform: onDelete)
+
+            Text(trip.stops.count > 1
+                 ? "Press and hold a stop to drag it. Swipe left to remove it."
+                 : "Add a destination to see your route.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .plainRow(top: 14, bottom: 30)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 8)
+    }
+}
+
+private extension View {
+    /// A list row with no separator, no background and tight insets.
+    func plainRow(top: CGFloat, bottom: CGFloat) -> some View {
+        self
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: top, leading: 16, bottom: bottom, trailing: 16))
+    }
+}
+
+struct StopRow: View {
+    let stop: Stop
+    let row: ItineraryRow
+    let day: DaySummary?
+    let isLast: Bool
+    let routing: Bool
+
+    private var subtitle: String {
+        if row.index == 0 {
+            if let depart = row.depart { return "Leave \(Fmt.time(depart))" }
+            return stop.address
+        }
+        guard row.routed, let arrive = row.arrive else {
+            return routing ? "Finding the route…" : "Route not loaded"
+        }
+        var text = "Arrive \(Fmt.time(arrive))"
+        if stop.nights > 0 {
+            text += " · \(Fmt.plural(stop.nights, "night"))"
+        } else if !isLast && stop.dwellMinutes > 0 {
+            text += " · \(Fmt.duration(Double(stop.dwellMinutes) * 60)) stop"
+        }
+        return text
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if row.startsDay, let day {
+                HStack(spacing: 8) {
+                    Text("DAY \(day.day)")
+                        .font(.caption.weight(.heavy))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Theme.dayColor(day.day), in: Capsule())
+                    Text(Fmt.dayDate(day.date))
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if day.driveSeconds > 0 {
+                        Text("\(Fmt.shortDuration(day.driveSeconds)) · \(Fmt.miles(day.meters))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(day.overLimit ? Color.orange : Color.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                .padding(.top, row.index == 0 ? 4 : 16)
+                .padding(.bottom, 8)
+            }
+
+            if row.index > 0 {
+                HStack(spacing: 12) {
+                    VStack(spacing: 3) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            Circle().fill(Theme.dayColor(row.day).opacity(0.55)).frame(width: 4, height: 4)
+                        }
+                    }
+                    .frame(width: 36)
+                    if row.routed {
+                        Label("\(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))",
+                              systemImage: "car.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 5)
+            }
+
+            HStack(spacing: 12) {
+                KindBadge(kind: stop.kind)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(stop.name)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 6)
+                if stop.nights > 0 {
+                    Image(systemName: "moon.stars.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.color(for: .lodging))
+                }
+                if stop.cost > 0 {
+                    Text(Fmt.money(stop.cost))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+// MARK: - Explore tab
+
+struct ExploreTab: View {
+    let selectedKind: StopKind?
+    let results: [Place]
+    let searching: Bool
+    let added: Set<UUID>
+    let selectedID: UUID?
+    let hasRoute: Bool
+    let onKind: (StopKind) -> Void
+    let onAdd: (Place) -> Void
+    let onFocus: (Place) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(StopKind.explorable, id: \.self) { kind in
+                        let active = kind == selectedKind
+                        Button {
+                            onKind(kind)
+                        } label: {
+                            Label(kind.label, systemImage: kind.symbol)
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 9)
+                                .foregroundStyle(active ? Color.white : Color.primary)
+                                .background(active ? AnyShapeStyle(Theme.color(for: kind)) : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                            in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+            }
+
+            if !hasRoute {
+                ContentUnavailableView("No route yet", systemImage: "map",
+                                       description: Text("Add a start and a destination, then explore what's along the way."))
+            } else if selectedKind == nil {
+                ContentUnavailableView("What's along the way?", systemImage: "sparkle.magnifyingglass",
+                                       description: Text("Pick a category to search the whole length of your route."))
+            } else if results.isEmpty && searching {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text("Searching along your route…").font(.footnote).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if results.isEmpty {
+                ContentUnavailableView("Nothing found", systemImage: "mappin.slash",
+                                       description: Text("No matches close to this route. Try another category."))
+            } else {
+                List {
+                    ForEach(results) { place in
+                        HStack(spacing: 12) {
+                            KindBadge(kind: place.kind, size: 34)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(place.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(detail(place))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            if added.contains(place.id) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Button {
+                                    onAdd(place)
+                                } label: {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.title2)
+                                        .foregroundStyle(Theme.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onFocus(place) }
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(place.id == selectedID ? Theme.accent.opacity(0.10) : Color.clear)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                    }
+                    if searching {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Still searching further along…").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+        }
+    }
+
+    private func detail(_ place: Place) -> String {
+        var parts = ["Mile \(Int(Geo.miles(place.routeMeters)))"]
+        parts.append(place.detourMinutes <= 1 ? "on your route" : "about \(place.detourMinutes) min detour")
+        if !place.locality.isEmpty { parts.append(place.locality) }
+        return parts.joined(separator: " · ")
+    }
+}

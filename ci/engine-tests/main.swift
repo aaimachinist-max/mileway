@@ -1,0 +1,340 @@
+import Foundation
+
+// Tests for the trip engine. Runs anywhere Swift runs (no Apple frameworks):
+//   swiftc -swift-version 5 -o engine-tests ci/engine-tests/main.swift Mileway/Engine/*.swift && ./engine-tests
+
+var failures = 0
+var checks = 0
+
+func check(_ ok: Bool, _ what: String, file: String = #file, line: Int = #line) {
+    checks += 1
+    if !ok {
+        failures += 1
+        print("FAIL line \(line): \(what)")
+    }
+}
+
+func close(_ a: Double, _ b: Double, within tol: Double) -> Bool { abs(a - b) <= tol }
+
+var utc = Calendar(identifier: .gregorian)
+utc.timeZone = TimeZone(identifier: "UTC")!
+
+func date(_ y: Int, _ m: Int, _ d: Int) -> Date {
+    utc.date(from: DateComponents(year: y, month: m, day: d, hour: 15))!
+}
+
+/// A straight leg between two stops at a fixed speed.
+func leg(_ a: Coordinate, _ b: Coordinate, mph: Double = 60, points: Int = 50) -> Leg {
+    let path = (0..<points).map { Geo.interpolate(a, b, Double($0) / Double(points - 1)) }
+    let meters = Geo.length(path)
+    return Leg(from: a, to: b, meters: meters, seconds: Geo.miles(meters) / mph * 3600, path: path)
+}
+
+func routed(_ trip: Trip, mph: Double = 60) -> Trip {
+    var t = trip
+    t.legs = []
+    for i in t.stops.indices.dropFirst() {
+        t.legs.append(leg(t.stops[i - 1].coordinate, t.stops[i].coordinate, mph: mph))
+    }
+    return t
+}
+
+let atlanta = Coordinate(lat: 33.7490, lon: -84.3880)
+let nashville = Coordinate(lat: 36.1627, lon: -86.7816)
+let louisville = Coordinate(lat: 38.2527, lon: -85.7585)
+let chicago = Coordinate(lat: 41.8781, lon: -87.6298)
+let quebec = Coordinate(lat: 46.8139, lon: -71.2080)
+
+// MARK: Geo
+
+check(close(Geo.miles(Geo.distance(atlanta, nashville)), 214, within: 4), "Atlanta-Nashville is about 214 mi in a straight line")
+check(Geo.distance(atlanta, atlanta) == 0, "zero distance to self")
+check(close(Geo.distance(atlanta, chicago), Geo.distance(chicago, atlanta), within: 0.001), "distance is symmetric")
+
+do {
+    let a = Coordinate(lat: 40, lon: -80), b = Coordinate(lat: 40, lon: -79)
+    let mid = Coordinate(lat: 40.1, lon: -79.5)
+    let r = Geo.distanceToSegment(mid, a, b)
+    check(close(r.meters, 11_120, within: 150), "point 0.1 degree north of a segment is about 11.1 km away, got \(r.meters)")
+    check(close(r.t, 0.5, within: 0.02), "projection lands mid-segment")
+    let beyond = Geo.distanceToSegment(Coordinate(lat: 40, lon: -78), a, b)
+    check(beyond.t == 1, "projection clamps to the segment end")
+}
+
+do {
+    // A zig-zag with tiny wobble simplifies to its corners.
+    var path: [Coordinate] = []
+    for i in 0...100 { path.append(Coordinate(lat: 35 + Double(i) * 0.01, lon: -84 + (i % 2 == 0 ? 0.00001 : -0.00001))) }
+    for i in 1...100 { path.append(Coordinate(lat: 36, lon: -84 + Double(i) * 0.01)) }
+    let simple = Geo.simplify(path, toleranceMeters: 30)
+    check(simple.count <= 4, "wobbly L-shape simplifies to a few points, got \(simple.count)")
+    check(simple.first == path.first && simple.last == path.last, "simplify keeps both ends")
+    check(close(Geo.length(simple), Geo.length(path), within: Geo.length(path) * 0.01), "simplify keeps the length within 1%")
+    check(Geo.simplify(Array(path.prefix(2)), toleranceMeters: 30).count == 2, "two points pass through")
+    let big = (0..<60_000).map { Coordinate(lat: 30 + Double($0) * 0.0001, lon: -90 + sin(Double($0) / 50) * 0.01) }
+    check(Geo.simplify(big, toleranceMeters: 40).count < big.count / 4, "60k-point path simplifies without crashing")
+    check(Geo.thin(path, maxPoints: 20).count == 20, "thin caps the point count")
+    check(Geo.thin(path, maxPoints: 20).last == path.last, "thin keeps the last point")
+}
+
+// MARK: RouteLine
+
+do {
+    let l1 = leg(atlanta, nashville), l2 = leg(nashville, louisville)
+    var trip = Trip(name: "t", startDate: date(2027, 3, 6))
+    trip.stops = [Stop(name: "A", coordinate: atlanta), Stop(name: "N", coordinate: nashville), Stop(name: "L", coordinate: louisville)]
+    trip.legs = [l2, l1] // out of order on purpose
+    let line = RouteLine(trip: trip)
+    check(close(line.totalMeters, l1.meters + l2.meters, within: 1), "route line length equals the legs' total")
+    check(close(line.totalSeconds, l1.seconds + l2.seconds, within: 1), "route line time equals the legs' total")
+    let atJoin = line.point(atMeters: l1.meters)!
+    check(Geo.distance(atJoin, nashville) < 50, "the point at leg 1's length is Nashville")
+    let half = line.point(atSeconds: l1.seconds / 2)!
+    check(Geo.distance(half, Geo.interpolate(atlanta, nashville, 0.5)) < 3000, "half the time is half way at constant speed, off by \(Geo.distance(half, Geo.interpolate(atlanta, nashville, 0.5)))")
+    check(close(line.meters(atSeconds: l1.seconds), l1.meters, within: 5), "meters(atSeconds:) matches at the join")
+    check(line.point(atMeters: -5) == atlanta && Geo.distance(line.point(atMeters: 9e9)!, louisville) < 1, "clamps at both ends")
+    let near = line.nearest(to: Coordinate(lat: nashville.lat, lon: nashville.lon - 0.06))!
+    check(close(near.routeMeters, l1.meters, within: 6000), "nearest() finds Nashville's position along the route")
+    check(close(near.offMeters, 5390, within: 600), "nearest() reports about 5.4 km off route, got \(near.offMeters)")
+    let samples = line.samples(count: 8)
+    check(samples.count == 8, "eight samples")
+    check(zip(samples, samples.dropFirst()).allSatisfy { $0.routeMeters < $1.routeMeters }, "samples run in route order")
+    check(RouteLine().isEmpty && RouteLine().samples(count: 4).isEmpty, "empty line is safe")
+
+    // Leg whose routed distance is longer than its simplified path.
+    var stretched = l1
+    stretched.meters *= 1.2
+    let sl = RouteLine(leg: stretched)
+    check(close(sl.totalMeters, stretched.meters, within: 1), "line is scaled to the routed distance")
+}
+
+// MARK: Trip helpers
+
+do {
+    var trip = Trip(name: "t", startDate: date(2027, 3, 6))
+    trip.stops = [Stop(name: "A", coordinate: atlanta), Stop(name: "N", coordinate: nashville),
+                  Stop(name: "G", coordinate: louisville, kind: .fuel), Stop(name: "C", coordinate: chicago)]
+    trip.normalizeKinds()
+    check(trip.stops.map(\.kind) == [.start, .waypoint, .fuel, .destination], "kinds follow position, named kinds stay")
+    trip.stops.swapAt(0, 3)
+    trip.normalizeKinds()
+    check(trip.stops.map(\.kind) == [.start, .waypoint, .fuel, .destination], "kinds re-normalize after a reorder")
+
+    trip = routed(trip)
+    check(trip.legs.count == 3, "three legs routed")
+    trip.stops.remove(at: 1)
+    trip.pruneLegs()
+    check(trip.legs.count == 1, "pruning keeps only legs that still connect neighbours, got \(trip.legs.count)")
+    check(trip.legInto(0) == nil && trip.legInto(99) == nil, "legInto is safe out of range")
+
+    // Saved trips survive a round trip through JSON, including leg matching.
+    let full = routed(SampleTrips.blueRidge(startDate: date(2027, 3, 6)))
+    let data = try! JSONEncoder().encode([full])
+    let back = try! JSONDecoder().decode([Trip].self, from: data)
+    check(back[0].stops == full.stops, "stops survive JSON")
+    check((1..<back[0].stops.count).allSatisfy { back[0].legInto($0) != nil }, "legs still match stops after JSON")
+}
+
+// MARK: Itinerary
+
+do {
+    var trip = Trip(name: "North", startDate: date(2027, 3, 6))
+    trip.settings.departMinutes = 8 * 60
+    trip.settings.maxDriveHoursPerDay = 5
+    trip.stops = [
+        Stop(name: "Atlanta", coordinate: atlanta, kind: .start),
+        Stop(name: "Nashville", coordinate: nashville, kind: .waypoint, dwellMinutes: 60),
+        Stop(name: "Louisville", coordinate: louisville, kind: .lodging, nights: 1),
+        Stop(name: "Chicago", coordinate: chicago, kind: .destination, nights: 2),
+    ]
+    trip = routed(trip)
+    let it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows.count == 4, "one row per stop")
+    check(it.rows.map(\.day) == [1, 1, 1, 2], "days: \(it.rows.map(\.day))")
+    check(it.rows.map(\.startsDay) == [true, false, false, true], "day headers: \(it.rows.map(\.startsDay))")
+    check(it.dayCount == 4, "1 night en route + 2 at the end = 4 days, got \(it.dayCount)")
+    check(it.nights == 3, "three nights")
+    check(Fmt.time(it.rows[0].depart!, calendar: utc) == "8:00 AM", "leaves at 8:00, got \(Fmt.time(it.rows[0].depart!, calendar: utc))")
+    let l1 = trip.legInto(1)!.seconds
+    check(close(it.rows[1].arrive!.timeIntervalSince(it.rows[0].depart!), l1, within: 1), "arrival = departure + drive")
+    check(close(it.rows[1].depart!.timeIntervalSince(it.rows[1].arrive!), 3600, within: 1), "one hour stop")
+    check(Fmt.time(it.rows[2].depart!, calendar: utc) == "8:00 AM", "leaves the hotel at 8:00 next morning")
+    check(utc.component(.day, from: it.rows[2].depart!) == 7, "next morning is the 7th")
+    check(it.rows[3].depart == nil && it.rows[0].arrive == nil, "no arrival at the start, no departure from the end")
+    check(close(it.totalMeters, trip.legs.reduce(0) { $0 + $1.meters }, within: 1), "total distance")
+    check(it.days.count == 4 && it.days[0].overLimit && !it.days[1].overLimit, "day 1 (6.1 h) is over the 5 h limit, day 2 (4.5 h) is not")
+    check(it.days[2].driveSeconds == 0, "a rest day has no driving")
+    check(it.missingLegs == 0 && !it.hasEstimates, "fully routed")
+
+    var partial = trip
+    partial.legs.removeLast()
+    partial.legs[0].estimated = true
+    let pit = ItineraryBuilder.build(partial, calendar: utc)
+    check(pit.missingLegs == 1 && !pit.rows[3].routed && pit.hasEstimates, "missing and estimated legs are reported")
+
+    check(ItineraryBuilder.build(Trip(name: "e", startDate: date(2027, 1, 1)), calendar: utc).rows.isEmpty, "empty trip is safe")
+    var one = Trip(name: "o", startDate: date(2027, 1, 1))
+    one.stops = [Stop(name: "A", coordinate: atlanta)]
+    check(ItineraryBuilder.build(one, calendar: utc).dayCount == 1, "one-stop trip is one day")
+
+    // MARK: Cost
+    var costTrip = trip
+    costTrip.settings.mpg = 25
+    costTrip.settings.gasPrice = 3
+    costTrip.settings.adults = 2
+    costTrip.settings.kids = 3
+    costTrip.settings.rooms = 2
+    costTrip.settings.lodgingPerNight = 100
+    costTrip.settings.foodPerPersonPerDay = 30
+    costTrip.stops[1].cost = 50
+    costTrip.stops[3].cost = 333 // explicit price for the 2-night stay
+    costTrip.extras = [ExtraCost(label: "Parking", amount: 40)]
+    let c = CostBreakdown.compute(costTrip, itinerary: it)
+    let miles = Geo.miles(it.totalMeters)
+    check(close(c.fuel, miles / 25 * 3, within: 0.01), "fuel = miles / mpg x price")
+    check(c.lodging == 1 * 2 * 100 + 333, "lodging: nightly rate x rooms, or the typed price; got \(c.lodging)")
+    check(c.food == 5 * 4 * 30, "food: 5 people x 4 days x $30")
+    check(c.stops == 50 && c.extras == 40, "stop costs and extras")
+    check(close(c.total, c.fuel + 533 + 600 + 50 + 40, within: 0.01), "total adds up")
+    check(close(c.perPerson, c.total / 5, within: 0.01) && close(c.perDay, c.total / 4, within: 0.01), "per person and per day")
+    var noMpg = costTrip
+    noMpg.settings.mpg = 0
+    check(CostBreakdown.compute(noMpg, itinerary: it).fuel == 0, "zero mpg does not divide by zero")
+}
+
+// MARK: Smart planner
+
+do {
+    // Atlanta to Quebec City in one go: about 1,060 straight-line miles, 17.7 h at 60 mph.
+    var trip = Trip(name: "Long haul", startDate: date(2027, 3, 6))
+    trip.settings.maxDriveHoursPerDay = 7
+    trip.settings.breakEveryHours = 2.5
+    trip.settings.tankRangeMiles = 380
+    trip.settings.departMinutes = 8 * 60
+    trip.settings.kids = 3
+    trip.stops = [Stop(name: "Atlanta", coordinate: atlanta, kind: .start), Stop(name: "Quebec", coordinate: quebec, kind: .destination)]
+    trip = routed(trip)
+    let line = RouteLine(trip: trip)
+    let sug = SmartPlanner.suggestions(for: trip)
+    let kinds = sug.map(\.kind)
+    let nights = sug.filter { $0.kind == .overnight }
+    check(nights.count == 2, "17.7 h at 7 h/day needs two overnight stops, got \(nights.count)")
+    check(kinds.filter { $0 == .lunch }.count == 3, "lunch on each of three days, got \(kinds.filter { $0 == .lunch }.count)")
+    check(kinds.contains(.stretch), "has stretch breaks")
+    check(sug.first { $0.kind == .stretch }?.searchKinds.first == .playground, "with kids, breaks look for playgrounds first")
+    check(kinds.contains(.fuel), "has a fuel stop")
+    check(zip(sug, sug.dropFirst()).allSatisfy { $0.routeMeters <= $1.routeMeters }, "suggestions run in route order")
+    check(sug.allSatisfy { (line.nearest(to: $0.coordinate)?.offMeters ?? 9e9) < 200 }, "every suggestion sits on the route")
+    check(sug.map(\.day).max() == 3, "three driving days")
+    if let first = nights.first {
+        let hours = line.totalSeconds * (first.routeMeters / line.totalMeters) / 3600
+        check(close(hours, 7, within: 0.2), "first night falls after about 7 h of driving, got \(hours)")
+    }
+    if let lunch = sug.first(where: { $0.kind == .lunch }) {
+        check((12 * 60..<12 * 60 + 10).contains(lunch.clockMinutes), "first lunch is right at noon, got \(Fmt.clock(lunch.clockMinutes))")
+    }
+    // No tank ever runs past its range.
+    var lastFuel = 0.0
+    var maxGap = 0.0
+    for f in sug where f.kind == .fuel { maxGap = max(maxGap, Geo.miles(f.routeMeters - lastFuel)); lastFuel = f.routeMeters }
+    maxGap = max(maxGap, Geo.miles(line.totalMeters - lastFuel))
+    check(maxGap <= 380, "longest stretch between fills is within range, got \(maxGap) mi")
+
+    // Once the suggested nights are added as stops, no more nights are suggested.
+    var planned = trip
+    for n in nights {
+        let stop = Stop(name: "Hotel", coordinate: n.coordinate, kind: .lodging, nights: 1)
+        planned.stops.insert(stop, at: Optimizer.insertionIndex(in: planned.stops, for: n.coordinate))
+    }
+    planned = routed(planned)
+    check(planned.stops.map(\.name) == ["Atlanta", "Hotel", "Hotel", "Quebec"], "hotels insert in route order")
+    let again = SmartPlanner.suggestions(for: planned)
+    check(!again.contains { $0.kind == .overnight }, "no overnight suggestions once nights are planned")
+    let pit = ItineraryBuilder.build(planned, calendar: utc)
+    check(pit.dayCount == 3 && pit.longDays.isEmpty, "the planned trip is 3 days with no over-long day")
+
+    // A short hop needs nothing.
+    var short = Trip(name: "Short", startDate: date(2027, 3, 6))
+    short.stops = [Stop(name: "A", coordinate: atlanta), Stop(name: "B", coordinate: Coordinate(lat: 34.2, lon: -84.4))]
+    short = routed(short)
+    check(SmartPlanner.suggestions(for: short).isEmpty, "a 30-mile hop gets no suggestions")
+
+    // A food stop at lunchtime counts as lunch.
+    var fed = Trip(name: "Fed", startDate: date(2027, 3, 6))
+    fed.settings.departMinutes = 9 * 60
+    fed.stops = [Stop(name: "A", coordinate: atlanta), Stop(name: "Lunch", coordinate: nashville, kind: .food, dwellMinutes: 45),
+                 Stop(name: "L", coordinate: louisville)]
+    fed = routed(fed)
+    check(!SmartPlanner.suggestions(for: fed).contains { $0.kind == .lunch }, "no lunch suggested when a food stop lands at 12:30")
+    fed.stops[1].kind = .waypoint
+    check(SmartPlanner.suggestions(for: fed).contains { $0.kind == .lunch }, "lunch is suggested when that stop is not a food stop")
+
+    // Unrouted trips do not crash.
+    var bare = trip
+    bare.legs = []
+    check(SmartPlanner.suggestions(for: bare).isEmpty, "no legs, no suggestions")
+    check(SmartPlanner.suggestions(for: trip, limit: 3).count == 3, "limit is respected")
+}
+
+// MARK: Optimizer
+
+do {
+    let a = Stop(name: "Atlanta", coordinate: atlanta), n = Stop(name: "Nashville", coordinate: nashville)
+    let l = Stop(name: "Louisville", coordinate: louisville), c = Stop(name: "Chicago", coordinate: chicago)
+    check(Optimizer.insertionIndex(in: [a, c], for: nashville) == 1, "insert between two stops")
+    check(Optimizer.insertionIndex(in: [a, n, c], for: louisville) == 2, "Louisville goes after Nashville")
+    check(Optimizer.insertionIndex(in: [a, l, c], for: nashville) == 1, "Nashville goes before Louisville")
+    check(Optimizer.insertionIndex(in: [a], for: nashville) == 1, "second stop appends")
+    check(Optimizer.insertionIndex(in: [], for: nashville) == 0, "first stop")
+    check(Optimizer.insertionIndex(in: [a, n], for: quebec) == 1, "the destination stays last even for a far-off stop")
+
+    let scrambled = [a, l, n, c]
+    let opt = Optimizer.optimized(scrambled)
+    check(opt.map(\.name) == ["Atlanta", "Nashville", "Louisville", "Chicago"], "optimizer untangles the order: \(opt.map(\.name))")
+    check(Optimizer.optimized([a, n, l, c]).map(\.name) == ["Atlanta", "Nashville", "Louisville", "Chicago"], "an already good order is unchanged")
+    check(Optimizer.optimized([a, n, c]).count == 3, "three stops pass through")
+
+    // Ten stops scattered along a line, shuffled: the result is never longer, and the ends stay put.
+    var many: [Stop] = (0..<10).map { Stop(name: "S\($0)", coordinate: Geo.interpolate(atlanta, quebec, Double($0) / 9)) }
+    let ordered = many
+    let middle = [many[5], many[2], many[8], many[1], many[6], many[3], many[7], many[4]]
+    many = [many[0]] + middle + [many[9]]
+    let fixed = Optimizer.optimized(many)
+    check(fixed.first?.name == "S0" && fixed.last?.name == "S9", "ends stay fixed")
+    check(fixed.map(\.name) == ordered.map(\.name), "ten shuffled stops come back in line: \(fixed.map(\.name))")
+}
+
+// MARK: Formatting and export
+
+check(Fmt.duration(0) == "0 min" && Fmt.duration(59 * 60) == "59 min" && Fmt.duration(3600) == "1 h" && Fmt.duration(7500) == "2 h 5 min", "durations")
+check(Fmt.shortDuration(7500) == "2h 05m" && Fmt.shortDuration(1800) == "30m", "short durations")
+check(Fmt.miles(1609.344 * 128.4) == "128 mi" && Fmt.miles(1609.344 * 2.5) == "2.5 mi" && Fmt.miles(1609.344 * 3) == "3 mi", "miles: \(Fmt.miles(1609.344 * 2.5))")
+check(Fmt.miles(1609.344 * 1234) == "1,234 mi", "miles with thousands")
+check(Fmt.money(1239.6) == "$1,240" && Fmt.money(0) == "$0" && Fmt.money(1_000_000) == "$1,000,000" && Fmt.money(-25) == "-$25", "money")
+check(Fmt.clock(0) == "12:00 AM" && Fmt.clock(725) == "12:05 PM" && Fmt.clock(1439) == "11:59 PM" && Fmt.clock(1500) == "1:00 AM", "clock")
+check(Fmt.dayDate(date(2026, 12, 26), calendar: utc) == "Sat, Dec 26", "day and date: \(Fmt.dayDate(date(2026, 12, 26), calendar: utc))")
+check(Fmt.plural(1, "night") == "1 night" && Fmt.plural(2, "night") == "2 nights", "plural")
+
+do {
+    let trip = routed(SampleTrips.blueRidge(startDate: date(2027, 3, 6)))
+    let text = Export.text(trip, calendar: utc)
+    check(text.hasPrefix("Blue Ridge to DC\n"), "export starts with the trip name")
+    check(text.contains("DAY 1 · Sat, Mar 6") && text.contains("DAY 2 · Sun, Mar 7") && text.contains("DAY 3 · Mon, Mar 8"), "export has day headers")
+    check(text.contains("Washington, DC (2 nights)") && text.contains("BUDGET"), "export has nights and budget")
+    check(trip.routeSummary == "Atlanta → Washington, DC", "route summary")
+
+    let url = Export.googleMapsURL(trip)!.absoluteString
+    check(url.hasPrefix("https://www.google.com/maps/dir/?api=1&origin=33.749,-84.388&destination=38.9072,-77.0369"), "google url: \(url)")
+    check(url.contains("waypoints=35.5951,-82.5515%7C37.271,-79.9414%7C38.518,-78.437"), "google waypoints are pipe-separated: \(url)")
+    var long = trip
+    long.stops = (0..<30).map { Stop(name: "S\($0)", coordinate: Geo.interpolate(atlanta, quebec, Double($0) / 29)) }
+    let longURL = Export.googleMapsURL(long)!.absoluteString
+    check(longURL.components(separatedBy: "%7C").count == 9, "google url is capped at 9 waypoints")
+    var single = trip
+    single.stops = [trip.stops[0]]
+    check(Export.googleMapsURL(single) == nil, "no url for a one-stop trip")
+    print(text)
+}
+
+print("\n\(checks - failures)/\(checks) checks passed")
+exit(failures == 0 ? 0 : 1)

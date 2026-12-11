@@ -1,0 +1,200 @@
+import Foundation
+
+// Everything in Engine/ uses Foundation only, so it can be compiled and
+// tested on any machine (see ci/engine-tests).
+
+struct Coordinate: Codable, Hashable, Sendable {
+    var lat: Double
+    var lon: Double
+
+    /// Same place to within about 10 cm. Used to match saved legs to stops.
+    func isSame(_ other: Coordinate) -> Bool {
+        abs(lat - other.lat) < 1e-6 && abs(lon - other.lon) < 1e-6
+    }
+}
+
+enum StopKind: String, Codable, CaseIterable, Sendable {
+    case start, waypoint, destination
+    case fuel, food, coffee, lodging, attraction, park, playground, rest, charging, scenic
+
+    /// Kinds whose label follows the stop's position in the trip.
+    var isPositional: Bool { self == .start || self == .waypoint || self == .destination }
+
+    var label: String {
+        switch self {
+        case .start: return "Start"
+        case .waypoint: return "Stop"
+        case .destination: return "Destination"
+        case .fuel: return "Gas"
+        case .food: return "Food"
+        case .coffee: return "Coffee"
+        case .lodging: return "Hotel"
+        case .attraction: return "Attraction"
+        case .park: return "Park"
+        case .playground: return "Playground"
+        case .rest: return "Rest area"
+        case .charging: return "EV charging"
+        case .scenic: return "Scenic view"
+        }
+    }
+
+    /// SF Symbol name.
+    var symbol: String {
+        switch self {
+        case .start: return "flag.fill"
+        case .waypoint: return "mappin"
+        case .destination: return "flag.checkered"
+        case .fuel: return "fuelpump.fill"
+        case .food: return "fork.knife"
+        case .coffee: return "cup.and.saucer.fill"
+        case .lodging: return "bed.double.fill"
+        case .attraction: return "star.fill"
+        case .park: return "tree.fill"
+        case .playground: return "figure.play"
+        case .rest: return "figure.walk"
+        case .charging: return "bolt.car.fill"
+        case .scenic: return "binoculars.fill"
+        }
+    }
+
+    /// What to type into a map search to find this kind of place.
+    var searchQuery: String {
+        switch self {
+        case .start, .waypoint, .destination: return "point of interest"
+        case .fuel: return "gas station"
+        case .food: return "restaurant"
+        case .coffee: return "coffee shop"
+        case .lodging: return "hotel"
+        case .attraction: return "tourist attraction"
+        case .park: return "park"
+        case .playground: return "playground"
+        case .rest: return "rest area"
+        case .charging: return "EV charging station"
+        case .scenic: return "scenic viewpoint"
+        }
+    }
+
+    var defaultDwellMinutes: Int {
+        switch self {
+        case .start, .destination: return 0
+        case .waypoint: return 30
+        case .fuel: return 10
+        case .food: return 45
+        case .coffee: return 15
+        case .lodging: return 0
+        case .attraction: return 90
+        case .park: return 45
+        case .playground: return 25
+        case .rest: return 15
+        case .charging: return 30
+        case .scenic: return 20
+        }
+    }
+
+    /// Kinds offered in the Explore tab, in display order.
+    static let explorable: [StopKind] = [.fuel, .food, .coffee, .attraction, .park, .playground, .scenic, .rest, .lodging, .charging]
+}
+
+struct Stop: Identifiable, Codable, Hashable, Sendable {
+    var id = UUID()
+    var name: String
+    var address: String = ""
+    var coordinate: Coordinate
+    var kind: StopKind = .waypoint
+    /// Minutes spent here before driving on (ignored when staying overnight).
+    var dwellMinutes: Int = 0
+    /// Nights slept here. 0 means a pass-through stop.
+    var nights: Int = 0
+    /// Money spent at this stop: tickets, a known hotel rate, and so on.
+    var cost: Double = 0
+    var notes: String = ""
+    var phone: String = ""
+    var website: String = ""
+}
+
+/// One driven segment between two consecutive stops.
+struct Leg: Codable, Hashable, Sendable {
+    var from: Coordinate
+    var to: Coordinate
+    var meters: Double
+    var seconds: Double
+    var path: [Coordinate]
+    /// True when no real route was available (offline) and this is a straight-line guess.
+    var estimated: Bool = false
+}
+
+struct TripSettings: Codable, Hashable, Sendable {
+    var mpg: Double = 24
+    var gasPrice: Double = 3.10
+    var tankRangeMiles: Double = 380
+    var adults: Int = 2
+    var kids: Int = 0
+    var rooms: Int = 1
+    var maxDriveHoursPerDay: Double = 7
+    var breakEveryHours: Double = 2.5
+    /// Minutes after midnight that each driving day starts.
+    var departMinutes: Int = 8 * 60
+    var lodgingPerNight: Double = 140
+    var foodPerPersonPerDay: Double = 35
+    var avoidTolls: Bool = false
+    var avoidHighways: Bool = false
+
+    var people: Int { max(1, adults + kids) }
+}
+
+struct ExtraCost: Identifiable, Codable, Hashable, Sendable {
+    var id = UUID()
+    var label: String
+    var amount: Double
+}
+
+struct Trip: Identifiable, Codable, Hashable, Sendable {
+    var id = UUID()
+    var name: String
+    var startDate: Date
+    var stops: [Stop] = []
+    /// Cache of routed segments, matched to stops by coordinates.
+    var legs: [Leg] = []
+    var settings = TripSettings()
+    var extras: [ExtraCost] = []
+    var theme: Int = 0
+    var createdAt = Date()
+    var updatedAt = Date()
+
+    func leg(from: Coordinate, to: Coordinate) -> Leg? {
+        legs.first { $0.from.isSame(from) && $0.to.isSame(to) }
+    }
+
+    /// The leg arriving at stop `index`, if it has been routed.
+    func legInto(_ index: Int) -> Leg? {
+        guard index > 0, index < stops.count else { return nil }
+        return leg(from: stops[index - 1].coordinate, to: stops[index].coordinate)
+    }
+
+    /// Drop cached legs that no longer connect two consecutive stops.
+    mutating func pruneLegs() {
+        var keep: [Leg] = []
+        for i in stops.indices.dropFirst() {
+            if let l = legInto(i), !keep.contains(where: { $0.from.isSame(l.from) && $0.to.isSame(l.to) }) {
+                keep.append(l)
+            }
+        }
+        legs = keep
+    }
+
+    /// First stop is the start, last is the destination, anything positional
+    /// in between is a plain stop. Named kinds (gas, hotel...) are left alone.
+    mutating func normalizeKinds() {
+        for i in stops.indices where stops[i].kind.isPositional {
+            if i == 0 { stops[i].kind = .start }
+            else if i == stops.count - 1 { stops[i].kind = .destination }
+            else { stops[i].kind = .waypoint }
+        }
+    }
+
+    var routeSummary: String {
+        guard let first = stops.first else { return "No stops yet" }
+        guard stops.count > 1, let last = stops.last else { return first.name }
+        return "\(first.name) → \(last.name)"
+    }
+}

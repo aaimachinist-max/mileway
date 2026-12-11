@@ -1,0 +1,108 @@
+name: Build
+
+# One push to main = one TestFlight build. Text-only changes are skipped.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  testflight:
+    name: Test, sign and upload to TestFlight
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets are present
+        run: |
+          missing=""
+          [ -z "$ASC_KEY_ID" ] && missing="$missing ASC_KEY_ID"
+          [ -z "$ASC_ISSUER_ID" ] && missing="$missing ASC_ISSUER_ID"
+          [ -z "$ASC_PRIVATE_KEY" ] && missing="$missing ASC_PRIVATE_KEY"
+          [ -z "$APPLE_TEAM_ID" ] && missing="$missing APPLE_TEAM_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+          echo "All four secrets are set."
+
+      - name: Trip engine tests
+        # Fails fast (under a minute) before any signing if the planning logic is broken.
+        run: |
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/engine-tests" ci/engine-tests/main.swift Mileway/Engine/*.swift
+          TZ=America/New_York "$RUNNER_TEMP/engine-tests" | tail -3
+
+      - name: Write API key file
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          KEYFILE="$RUNNER_TEMP/keys/AuthKey_${ASC_KEY_ID}.p8"
+          if printf '%s' "$ASC_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$ASC_PRIVATE_KEY" > "$KEYFILE"
+          else
+            # Secret was pasted without the BEGIN/END lines: rebuild the PEM wrapper.
+            BODY=$(printf '%s' "$ASC_PRIVATE_KEY" | tr -d ' \r\n\t')
+            { echo "-----BEGIN PRIVATE KEY-----"; printf '%s\n' "$BODY" | fold -w 64; echo "-----END PRIVATE KEY-----"; } > "$KEYFILE"
+          fi
+          if openssl pkey -in "$KEYFILE" -noout 2>/dev/null; then
+            echo "Private key parses correctly."
+          else
+            echo "::error::ASC_PRIVATE_KEY is not a valid .p8 private key. Re-create the secret with the full contents of the AuthKey_XXXX.p8 file."
+            exit 1
+          fi
+
+      - name: Archive
+        # Archived with ad-hoc signing, so no registered device is needed. The export
+        # step below re-signs for distribution with Apple's cloud-managed certificate.
+        run: |
+          xcodebuild -project Mileway.xcodeproj -scheme Mileway \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Mileway.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY=- \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            archive > archive.log 2>&1 || FAILED=1
+          # Every compiler error with its file and line, so one log read is enough to fix them all.
+          grep -E "error: |error:|ARCHIVE (SUCCEEDED|FAILED)" archive.log | sort -u | head -120 || true
+          if [ -n "$FAILED" ]; then tail -60 archive.log; exit 1; fi
+
+      - name: Export and upload
+        run: |
+          cp ci/ExportOptions.plist "$RUNNER_TEMP/ExportOptions.plist"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Mileway.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            > export.log 2>&1 || FAILED=1
+          grep -E "error|EXPORT (SUCCEEDED|FAILED)|Upload|upload" export.log | sort -u | head -60 || true
+          if [ -n "$FAILED" ]; then
+            tail -80 export.log
+            echo "===== distribution logs ====="
+            for f in $(ls -d /var/folders/*/*/T/Mileway_*.xcdistributionlogs 2>/dev/null | tail -1)/*.log; do echo "--- $f"; grep -iE "error|fail|entitle|profile|certificate" "$f" | tail -40; done 2>/dev/null || true
+            exit 1
+          fi
+          echo "Uploaded build ${{ github.run_number }} to App Store Connect."
+
+      - name: Remove API key file
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/keys"

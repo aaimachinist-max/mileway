@@ -1,0 +1,570 @@
+import SwiftUI
+import MapKit
+
+// MARK: - Place search
+
+/// Full-screen search for a city, address or place.
+struct PlaceSearchSheet: View {
+    let title: String
+    var allowCurrentLocation: Bool = false
+    var near: Coordinate? = nil
+    let onPick: (Place) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var completer = SearchCompleter()
+    @State private var locator = LocationService()
+    @State private var text = ""
+    @State private var busy = false
+    @State private var message: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("City, address or place", text: $text)
+                        .focused($focused)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                    if !text.isEmpty {
+                        Button {
+                            text = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(12)
+                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                List {
+                    if let message {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    if allowCurrentLocation && text.isEmpty {
+                        Button {
+                            useCurrentLocation()
+                        } label: {
+                            Label("Current location", systemImage: "location.fill")
+                                .font(.body.weight(.medium))
+                        }
+                    }
+                    ForEach(completer.results, id: \.self) { result in
+                        Button {
+                            pick(result)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(result.title)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color.primary)
+                                if !result.subtitle.isEmpty {
+                                    Text(result.subtitle)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .overlay {
+                    if busy {
+                        ProgressView().controlSize(.large)
+                    } else if text.isEmpty && !allowCurrentLocation {
+                        ContentUnavailableView("Search the map", systemImage: "map",
+                                               description: Text("Type a city, an address, or the name of a place."))
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .onChange(of: text) { _, new in
+                message = nil
+                completer.update(new, near: near)
+            }
+            .onAppear { focused = true }
+            .disabled(busy)
+        }
+    }
+
+    private func pick(_ result: MKLocalSearchCompletion) {
+        busy = true
+        Task {
+            let place = await PlaceSearch.resolve(result)
+            busy = false
+            if let place {
+                onPick(place)
+                dismiss()
+            } else {
+                message = "Couldn't load that place. Check your connection and try again."
+            }
+        }
+    }
+
+    private func useCurrentLocation() {
+        busy = true
+        Task {
+            if let c = await locator.current() {
+                let place = await LocationService.describe(c)
+                busy = false
+                onPick(place)
+                dismiss()
+            } else {
+                busy = false
+                message = "Location isn't available. Allow it in Settings, or type where you're starting."
+            }
+        }
+    }
+}
+
+// MARK: - New trip
+
+struct NewTripSheet: View {
+    let onCreate: (Trip) -> Void
+
+    @Environment(TripStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var from: Place?
+    @State private var to: Place?
+    @State private var date = Date()
+    @State private var roundTrip = false
+    @State private var adults = 2
+    @State private var kids = 0
+    @State private var theme = Int.random(in: 0..<Theme.palettes.count)
+    @State private var picking: Field?
+
+    enum Field: String, Identifiable {
+        case from, to
+        var id: String { rawValue }
+    }
+
+    private var autoName: String {
+        guard let to else { return "My road trip" }
+        return roundTrip ? "\(to.name) and back" : "\(to.name) trip"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Route") {
+                    placeRow("Start", symbol: "flag.fill", place: from, kind: .start) { picking = .from }
+                    placeRow("Destination", symbol: "flag.checkered", place: to, kind: .destination) { picking = .to }
+                    Toggle("Round trip", isOn: $roundTrip)
+                }
+                Section("When and who") {
+                    DatePicker("Leaving", selection: $date, displayedComponents: .date)
+                    Stepper("Adults: \(adults)", value: $adults, in: 1...12)
+                    Stepper("Kids: \(kids)", value: $kids, in: 0...12)
+                }
+                Section("Name and color") {
+                    TextField(autoName, text: $name)
+                    HStack(spacing: 12) {
+                        ForEach(Theme.palettes.indices, id: \.self) { i in
+                            Circle()
+                                .fill(Theme.gradient(i))
+                                .frame(width: 34, height: 34)
+                                .overlay {
+                                    if i == theme {
+                                        Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(.white)
+                                    }
+                                }
+                                .onTapGesture { theme = i }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section {
+                    Text("You can add as many stops as you like once the trip is open.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("New trip")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Create") { create() }
+                        .fontWeight(.semibold)
+                        .disabled(from == nil || to == nil)
+                }
+            }
+            .onAppear {
+                adults = store.defaults.adults
+                kids = store.defaults.kids
+            }
+            .sheet(item: $picking) { field in
+                PlaceSearchSheet(title: field == .from ? "Starting from" : "Going to",
+                                 allowCurrentLocation: field == .from,
+                                 near: from?.coordinate) { place in
+                    if field == .from { from = place } else { to = place }
+                }
+            }
+        }
+    }
+
+    private func placeRow(_ label: String, symbol: String, place: Place?, kind: StopKind, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                KindBadge(kind: kind, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label).font(.caption).foregroundStyle(.secondary)
+                    Text(place?.name ?? "Choose")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(place == nil ? Theme.accent : Color.primary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func create() {
+        guard let from, let to else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        var trip = Trip(name: trimmed.isEmpty ? autoName : trimmed, startDate: date)
+        trip.settings = store.defaults
+        trip.settings.adults = adults
+        trip.settings.kids = kids
+        trip.theme = theme
+        var start = from.asStop(kind: .start)
+        start.dwellMinutes = 0
+        var end = to.asStop(kind: roundTrip ? .waypoint : .destination)
+        end.dwellMinutes = roundTrip ? 60 : 0
+        trip.stops = [start, end]
+        if roundTrip {
+            var home = from.asStop(kind: .destination)
+            home.dwellMinutes = 0
+            trip.stops.append(home)
+        }
+        onCreate(trip)
+        dismiss()
+    }
+}
+
+// MARK: - Settings
+
+/// The assumptions behind the plan and the budget. Shared by a trip's
+/// settings and the app-wide defaults.
+struct SettingsSections: View {
+    @Binding var settings: TripSettings
+
+    private var departure: Binding<Date> {
+        Binding(
+            get: {
+                Calendar.current.startOfDay(for: Date()).addingTimeInterval(Double(settings.departMinutes) * 60)
+            },
+            set: { new in
+                let c = Calendar.current.dateComponents([.hour, .minute], from: new)
+                settings.departMinutes = (c.hour ?? 8) * 60 + (c.minute ?? 0)
+            }
+        )
+    }
+
+    var body: some View {
+        Section("Travelers") {
+            Stepper("Adults: \(settings.adults)", value: $settings.adults, in: 1...12)
+            Stepper("Kids: \(settings.kids)", value: $settings.kids, in: 0...12)
+            Stepper("Hotel rooms: \(settings.rooms)", value: $settings.rooms, in: 1...6)
+        }
+        Section {
+            DatePicker("Start driving at", selection: departure, displayedComponents: .hourAndMinute)
+            VStack(alignment: .leading) {
+                Text("Most driving in a day: \(Fmt.duration(settings.maxDriveHoursPerDay * 3600))")
+                Slider(value: $settings.maxDriveHoursPerDay, in: 2...14, step: 0.5)
+            }
+            VStack(alignment: .leading) {
+                Text("Take a break every \(Fmt.duration(settings.breakEveryHours * 3600))")
+                Slider(value: $settings.breakEveryHours, in: 1...5, step: 0.5)
+            }
+        } header: {
+            Text("Pace")
+        } footer: {
+            Text("Smart plan uses these to place meals, breaks and overnight stops.")
+        }
+        Section("Vehicle") {
+            NumberField(label: "Fuel economy", value: $settings.mpg, suffix: "mpg")
+            NumberField(label: "Gas price", value: $settings.gasPrice, prefix: "$", suffix: "/gal")
+            NumberField(label: "Range on a full tank", value: $settings.tankRangeMiles, suffix: "mi")
+        }
+        Section("Daily costs") {
+            NumberField(label: "Hotel, per room per night", value: $settings.lodgingPerNight, prefix: "$")
+            NumberField(label: "Food, per person per day", value: $settings.foodPerPersonPerDay, prefix: "$")
+        }
+        Section("Roads") {
+            Toggle("Avoid tolls", isOn: $settings.avoidTolls)
+            Toggle("Avoid highways", isOn: $settings.avoidHighways)
+        }
+    }
+}
+
+struct TripSettingsSheet: View {
+    let tripID: UUID
+
+    @Environment(TripStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = TripSettings()
+    @State private var name = ""
+    @State private var date = Date()
+    @State private var theme = 0
+    @State private var loaded = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Trip") {
+                    TextField("Trip name", text: $name)
+                    DatePicker("Leaving", selection: $date, displayedComponents: .date)
+                    HStack(spacing: 12) {
+                        ForEach(Theme.palettes.indices, id: \.self) { i in
+                            Circle()
+                                .fill(Theme.gradient(i))
+                                .frame(width: 34, height: 34)
+                                .overlay {
+                                    if i == theme {
+                                        Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(.white)
+                                    }
+                                }
+                                .onTapGesture { theme = i }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                SettingsSections(settings: $draft)
+                Section {
+                    Button("Use these for new trips too") {
+                        store.setDefaults(draft)
+                    }
+                }
+            }
+            .navigationTitle("Trip settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { apply() }.fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                guard !loaded, let trip = store.trip(tripID) else { return }
+                loaded = true
+                draft = trip.settings
+                name = trip.name
+                date = trip.startDate
+                theme = trip.theme
+            }
+        }
+    }
+
+    private func apply() {
+        guard let before = store.trip(tripID) else { dismiss(); return }
+        let roadsChanged = before.settings.avoidTolls != draft.avoidTolls || before.settings.avoidHighways != draft.avoidHighways
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        store.update(tripID) { t in
+            t.settings = draft
+            t.startDate = date
+            t.theme = theme
+            if !trimmed.isEmpty { t.name = trimmed }
+        }
+        if roadsChanged { store.route(tripID, force: true) }
+        dismiss()
+    }
+}
+
+struct DefaultsSheet: View {
+    @Environment(TripStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = TripSettings()
+    @State private var loaded = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("These are the starting values for every new trip. Each trip can still have its own.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                SettingsSections(settings: $draft)
+                Section("About") {
+                    LabeledContent("Trips saved", value: "\(store.trips.count)")
+                    Text("Everything stays on this iPhone. There is no account and no server. Maps, routes and places come from Apple Maps.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("My defaults")
+            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        store.setDefaults(draft)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                guard !loaded else { return }
+                loaded = true
+                draft = store.defaults
+            }
+        }
+    }
+}
+
+// MARK: - Stop editor
+
+struct StopEditorSheet: View {
+    let tripID: UUID
+    let original: Stop
+
+    @Environment(TripStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var draft: Stop
+    @State private var overnight: Bool
+
+    init(tripID: UUID, stop: Stop) {
+        self.tripID = tripID
+        self.original = stop
+        _draft = State(initialValue: stop)
+        _overnight = State(initialValue: stop.nights > 0)
+    }
+
+    private var isFirst: Bool {
+        store.trip(tripID)?.stops.first?.id == original.id
+    }
+
+    /// Start, stop and destination all show as a plain "Stop"; the trip
+    /// relabels them by position.
+    private var kindBinding: Binding<StopKind> {
+        Binding(get: { draft.kind.isPositional ? .waypoint : draft.kind },
+                set: { draft.kind = $0 })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        KindBadge(kind: draft.kind, size: 40)
+                        TextField("Name", text: $draft.name)
+                            .font(.title3.weight(.semibold))
+                    }
+                    if !draft.address.isEmpty {
+                        Text(draft.address).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Picker("Type", selection: kindBinding) {
+                        Label("Stop", systemImage: StopKind.waypoint.symbol).tag(StopKind.waypoint)
+                        ForEach(StopKind.explorable, id: \.self) { kind in
+                            Label(kind.label, systemImage: kind.symbol).tag(kind)
+                        }
+                    }
+                }
+
+                if !isFirst {
+                    Section("Time here") {
+                        Toggle("Stay overnight", isOn: $overnight.animation())
+                            .onChange(of: overnight) { _, on in
+                                if on && draft.nights < 1 { draft.nights = 1 }
+                            }
+                        if overnight {
+                            Stepper("Nights: \(max(1, draft.nights))", value: $draft.nights, in: 1...30)
+                        } else {
+                            Stepper("Stop for \(Fmt.duration(Double(draft.dwellMinutes) * 60))", value: $draft.dwellMinutes, in: 0...720, step: 15)
+                        }
+                    }
+                }
+
+                Section {
+                    NumberField(label: overnight ? "Price for the stay" : "Cost here", value: $draft.cost, prefix: "$")
+                    TextField("Notes", text: $draft.notes, axis: .vertical)
+                        .lineLimit(2...6)
+                } header: {
+                    Text("Cost and notes")
+                } footer: {
+                    if overnight {
+                        Text("Leave the price empty to use your nightly hotel rate.")
+                    }
+                }
+
+                Section {
+                    Button {
+                        PlaceSearch.openDirections(to: draft)
+                    } label: {
+                        Label("Directions in Apple Maps", systemImage: "arrow.triangle.turn.up.right.circle.fill")
+                    }
+                    if !draft.phone.isEmpty, let url = URL(string: "tel:" + draft.phone.filter { $0.isNumber || $0 == "+" }) {
+                        Button {
+                            openURL(url)
+                        } label: {
+                            Label("Call \(draft.phone)", systemImage: "phone.fill")
+                        }
+                    }
+                    if !draft.website.isEmpty, let url = URL(string: draft.website) {
+                        Button {
+                            openURL(url)
+                        } label: {
+                            Label("Website", systemImage: "safari.fill")
+                        }
+                    }
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        store.update(tripID) { t in t.stops.removeAll { $0.id == original.id } }
+                        store.route(tripID)
+                        dismiss()
+                    } label: {
+                        Label("Remove from trip", systemImage: "trash")
+                    }
+                }
+            }
+            .navigationTitle(draft.kind.label)
+            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { apply() }.fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func apply() {
+        var stop = draft
+        stop.nights = overnight ? max(1, draft.nights) : 0
+        if stop.name.trimmingCharacters(in: .whitespaces).isEmpty { stop.name = original.name }
+        store.update(tripID) { t in
+            if let i = t.stops.firstIndex(where: { $0.id == original.id }) { t.stops[i] = stop }
+        }
+        dismiss()
+    }
+}
