@@ -19,7 +19,7 @@ enum Export {
             }
             if row.index > 0 {
                 if row.routed {
-                    lines.append("   ↓ \(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))")
+                    lines.append("   ↓ \(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))\(row.roadNights > 0 ? " · \(Fmt.plural(row.roadNights, "night")) on the way, place not picked" : "")")
                 } else {
                     lines.append("   ↓ route not loaded yet")
                 }
@@ -28,7 +28,7 @@ enum Export {
             if let arrive = row.arrive, row.routed { line += "\(Fmt.time(arrive, calendar: calendar))  " }
             else if row.index == 0, let depart = row.depart { line += "\(Fmt.time(depart, calendar: calendar))  " }
             line += stop.name
-            if stop.nights > 0 { line += " (\(Fmt.plural(stop.nights, "night")))" }
+            if row.nights > 0 { line += " (\(Fmt.plural(row.nights, "night")))" }
             else if stop.dwellMinutes > 0 && row.index > 0 { line += " (\(Fmt.duration(Double(stop.dwellMinutes) * 60)))" }
             lines.append(line)
             if !stop.address.isEmpty { lines.append("    \(stop.address)") }

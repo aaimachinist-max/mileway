@@ -200,7 +200,7 @@ struct TripView: View {
         .mapItemDetailSheet(item: $detailItem)
         .sheet(item: $editingStop) { stop in
             let row = itinerary.rows.first { $0.id == stop.id }
-            StopEditorSheet(tripID: tripID, stop: stop, plannedArrive: row?.arrive, plannedLeave: row?.depart)
+            StopEditorSheet(tripID: tripID, stop: stop, plannedArrive: row?.arrive, plannedLeave: row?.depart, heldNights: row?.heldNights ?? 0)
         }
         .sheet(isPresented: $showAddStop) {
             PlaceSearchSheet(title: "Add a stop", near: trip.stops.last?.coordinate) { place in
@@ -586,14 +586,19 @@ struct TripView: View {
     private func header(_ trip: Trip, _ itinerary: Itinerary, _ cost: CostBreakdown) -> some View {
         VStack(spacing: 10) {
             HStack(spacing: 6) {
-                StatPill(symbol: "road.lanes", text: Fmt.miles(itinerary.totalMeters))
-                StatPill(symbol: "clock.fill", text: Fmt.shortDuration(itinerary.totalSeconds))
-                StatPill(symbol: "sun.max.fill", text: Fmt.plural(itinerary.dayCount, "day"))
-                StatPill(symbol: "dollarsign.circle.fill", text: Fmt.money(cost.total))
-                if store.isRouting(tripID) {
-                    ProgressView().controlSize(.small)
+                // Scrolls sideways on a long trip instead of cutting the numbers short.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        StatPill(symbol: "road.lanes", text: Fmt.miles(itinerary.totalMeters))
+                        StatPill(symbol: "clock.fill", text: Fmt.shortDuration(itinerary.totalSeconds))
+                        StatPill(symbol: "sun.max.fill", text: Fmt.plural(itinerary.dayCount, "day"))
+                        StatPill(symbol: "dollarsign.circle.fill", text: Fmt.money(cost.total))
+                        if store.isRouting(tripID) {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .fixedSize()
                 }
-                Spacer(minLength: 0)
                 Button {
                     detent = detent == .full ? .half : .full
                 } label: {
@@ -985,6 +990,23 @@ struct PlanTab: View {
                 .plainRow(top: 0, bottom: 8)
             }
 
+            if itinerary.roadNights > 0 {
+                Button(action: onSmart) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "moon.zzz.fill").foregroundStyle(.indigo)
+                        Text("\(Fmt.plural(itinerary.roadNights, "night")) on the road \(itinerary.roadNights == 1 ? "has" : "have") no place to sleep yet. Smart plan can pick \(itinerary.roadNights == 1 ? "one" : "them").")
+                            .font(.footnote)
+                            .foregroundStyle(Color.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .plainRow(top: 0, bottom: 8)
+            }
+
             ForEach(itinerary.longDays) { day in
                 Button(action: onSmart) {
                     HStack(spacing: 10) {
@@ -1006,6 +1028,8 @@ struct PlanTab: View {
                 StopRow(stop: trip.stops[row.index], row: row, day: itinerary.day(row.day),
                         isLast: row.index == trip.stops.count - 1, routing: routing,
                         legName: trip.legInto(row.index)?.name ?? "",
+                        heldForName: row.heldFor.flatMap { $0 < trip.stops.count ? trip.stops[$0].name : nil } ?? "",
+                        onSmart: onSmart,
                         forecast: forecast(for: row),
                         alertCount: weather[Weather.cacheKey(trip.stops[row.index].coordinate)]?.alerts.count ?? 0,
                         onWeather: onWeather,
@@ -1096,6 +1120,9 @@ struct StopRow: View {
     let isLast: Bool
     let routing: Bool
     var legName: String = ""
+    /// The stop whose arrive-by time the extra nights here are for.
+    var heldForName: String = ""
+    var onSmart: () -> Void = {}
     var forecast: DayWeather? = nil
     var alertCount: Int = 0
     var onWeather: () -> Void = {}
@@ -1110,6 +1137,14 @@ struct StopRow: View {
         if row.leavesBeforeArrival { return ("Your leave time is before you can get here", false) }
         if row.lateBy > 0, let target = stop.arriveBy {
             return ("\(Fmt.duration(row.lateBy)) later than your \(Fmt.time(target)) target", false)
+        }
+        if row.heldNights > 0 {
+            let extra = row.heldNights == row.nights ? Fmt.plural(row.nights, "night") : "\(Fmt.plural(row.heldNights, "extra night"))"
+            return ("\(extra) here so you reach \(heldForName.isEmpty ? "the next stop" : heldForName) on time", true)
+        }
+        if row.earlyBy >= 60, let target = stop.arriveBy {
+            let sameDay = row.arrive.map { Calendar.current.isDate($0, inSameDayAs: target) } ?? true
+            return ("\(Fmt.duration(row.earlyBy)) ahead of your \(sameDay ? "" : Fmt.dayDate(target) + " ")\(Fmt.time(target)) target", true)
         }
         if let forecast, let note = Weather.notes(forecast, kind: stop.kind).first {
             return (note, note.hasPrefix("Good"))
@@ -1130,6 +1165,8 @@ struct StopRow: View {
             // A fixed leave time: say when, with the day if it is not today.
             let sameDay = Calendar.current.isDate(leave, inSameDayAs: arrive)
             text += " · leave \(sameDay ? "" : Fmt.dayDate(leave) + " ")\(Fmt.time(leave))"
+        } else if row.nights > 0, !isLast, let leave = row.depart {
+            text += " · leave \(Fmt.dayDate(leave)) \(Fmt.time(leave))"
         } else if row.nights == 0 && !isLast && stop.dwellMinutes > 0 {
             text += " · \(Fmt.duration(Double(stop.dwellMinutes) * 60)) stop"
         }
@@ -1146,11 +1183,19 @@ struct StopRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if row.startsDay, let day {
-                dayHeader(day)
-            }
-            if row.index > 0 {
+            if row.roadNights > 0 {
+                // A drive that runs over several days: the drive, the nights
+                // still to place, then the day you arrive.
                 drive
+                roadNightsCard
+                if let day { dayHeader(day) }
+            } else {
+                if row.startsDay, let day {
+                    dayHeader(day)
+                }
+                if row.index > 0 {
+                    drive
+                }
             }
             if stop.kind == .via {
                 viaLine
@@ -1214,6 +1259,44 @@ struct StopRow: View {
         .padding(.vertical, 10)
         .contentShape(Rectangle())
         .onTapGesture { onLeg() }
+    }
+
+    /// Nights the drive needs that have no stop yet.
+    private var roadNightsCard: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "moon.zzz.fill")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.indigo)
+                .frame(width: 20, height: 20)
+                .background(Color(.systemBackground), in: Circle())
+                .frame(width: rail)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(Fmt.plural(row.roadNights, "night")) on the way")
+                        .font(.subheadline.weight(.semibold))
+                    Text("This drive takes \(Fmt.plural(row.roadNights + 1, "day")) at your daily limit. No place picked yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Text("Smart plan")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.indigo)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.indigo.opacity(0.13), in: Capsule())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.indigo.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+            }
+        }
+        .padding(.bottom, 2)
+        .contentShape(Rectangle())
+        .onTapGesture { onSmart() }
     }
 
     private var dot: some View {

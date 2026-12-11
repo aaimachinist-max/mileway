@@ -497,6 +497,8 @@ struct DefaultsSheet: View {
 struct StopEditorSheet: View {
     let tripID: UUID
     let original: Stop
+    /// Nights the plan adds here to meet a later arrive-by time.
+    let heldNights: Int
 
     @Environment(TripStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -510,7 +512,8 @@ struct StopEditorSheet: View {
 
     /// `plannedArrive` and `plannedLeave` are what the plan currently works out
     /// for this stop; they are the starting values when a time is first fixed.
-    init(tripID: UUID, stop: Stop, plannedArrive: Date? = nil, plannedLeave: Date? = nil) {
+    init(tripID: UUID, stop: Stop, plannedArrive: Date? = nil, plannedLeave: Date? = nil, heldNights: Int = 0) {
+        self.heldNights = heldNights
         self.tripID = tripID
         self.original = stop
         _draft = State(initialValue: stop)
@@ -549,7 +552,10 @@ struct StopEditorSheet: View {
                         Text(draft.address).font(.footnote).foregroundStyle(.secondary)
                     }
                     Picker("Type", selection: kindBinding) {
-                        Label("Stop", systemImage: StopKind.waypoint.symbol).tag(StopKind.waypoint)
+                        // The plain choice is named for where the stop sits in the trip.
+                        Label(isFirst ? "Start" : isLast ? "Destination" : "Stop",
+                              systemImage: (isFirst ? StopKind.start : isLast ? StopKind.destination : StopKind.waypoint).symbol)
+                            .tag(StopKind.waypoint)
                         if draft.kind == .via {
                             Label(StopKind.via.label, systemImage: StopKind.via.symbol).tag(StopKind.via)
                         }
@@ -598,8 +604,10 @@ struct StopEditorSheet: View {
                     } footer: {
                         if fixedLeave && !isLast {
                             Text("How long you stay, and any nights, follow from the leave time.")
+                        } else if heldNights > 0 {
+                            Text("The plan adds \(Fmt.plural(heldNights, "night")) here so a later stop is reached on its arrive-by day. Set a leave time here to decide it yourself.")
                         } else if fixedArrive {
-                            Text("The plan warns you if you would arrive after this.")
+                            Text("If the plan gets here a day or more early, the spare days are spent at the last place you stay before this. You get a warning if you would be late.")
                         }
                     }
                 }

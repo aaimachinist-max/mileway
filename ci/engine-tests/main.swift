@@ -135,6 +135,110 @@ do {
     check((1..<back[0].stops.count).allSatisfy { back[0].legInto($0) != nil }, "legs still match stops after JSON")
 }
 
+// MARK: Long drives and arrive-by
+
+do {
+    // The trip from the bug report: Grayson to Quebec City and back, about 20 hours each way.
+    func leg(_ a: Coordinate, _ b: Coordinate, hours: Double, miles: Double) -> Leg {
+        Leg(from: a, to: b, meters: miles * 1609.344, seconds: hours * 3600, path: [a, b])
+    }
+    func day(_ d: Date) -> String { "\(utc.component(.month, from: d))/\(utc.component(.day, from: d))" }
+    var trip = Trip(name: "Quebec and back", startDate: utc.date(from: DateComponents(year: 2026, month: 12, day: 24))!)
+    trip.settings.departMinutes = 8 * 60
+    trip.settings.maxDriveHoursPerDay = 7
+    trip.settings.rooms = 1
+    trip.settings.lodgingPerNight = 100
+    trip.stops = [
+        Stop(name: "Home", coordinate: atlanta, kind: .start),
+        Stop(name: "Quebec City", coordinate: quebec, kind: .waypoint, dwellMinutes: 60),
+        Stop(name: "Home", coordinate: atlanta, kind: .destination),
+    ]
+    trip.legs = [leg(atlanta, quebec, hours: 20 + 16.0 / 60, miles: 1349), leg(quebec, atlanta, hours: 20 + 38.0 / 60, miles: 1350)]
+
+    var it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].roadNights == 2 && it.rows[1].day == 3, "20 h at 7 h a day takes three days: nights \(it.rows[1].roadNights), day \(it.rows[1].day)")
+    check(day(it.rows[1].arrive!) == "12/26" && Fmt.time(it.rows[1].arrive!, calendar: utc) == "2:16 PM", "arrives Dec 26 at 2:16 PM, got \(day(it.rows[1].arrive!)) \(Fmt.time(it.rows[1].arrive!, calendar: utc))")
+    check(it.longDays.isEmpty, "no day is over the limit once the drive is split")
+    check(close(it.day(1)!.driveSeconds, 7 * 3600, within: 1) && close(it.day(2)!.driveSeconds, 7 * 3600, within: 1) && close(it.day(3)!.driveSeconds, 6 * 3600 + 16 * 60, within: 1), "driving per day: 7, 7, 6 h 16")
+    check(close(it.days.reduce(0) { $0 + $1.meters }, it.totalMeters, within: 1) && close(it.totalSeconds, (40 + 54.0 / 60) * 3600, within: 1), "split days add up to the whole trip")
+    check(it.rows[2].roadNights == 3 && day(it.rows[2].arrive!) == "12/29", "the way back sleeps first, then two more nights: \(it.rows[2].roadNights), \(day(it.rows[2].arrive!))")
+    check(it.roadNights == 5 && it.nights == 5 && it.dayCount == 6, "five nights on the road, six days: \(it.roadNights), \(it.dayCount)")
+    check(CostBreakdown.compute(trip, itinerary: it).lodging == 500, "nights on the road are in the budget")
+    check(it.rows.map(\.startsDay) == [true, true, true], "each stop is on its own day")
+
+    // Arrive home by Jan 2, 10:50 PM: the spare days are spent in Quebec City.
+    trip.stops[2].arriveBy = utc.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 22, minute: 50))!
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].nights == 5 && it.rows[1].heldNights == 5 && it.rows[1].heldFor == 2, "five nights in Quebec City, got \(it.rows[1].nights)")
+    check(day(it.rows[1].arrive!) == "12/26" && day(it.rows[1].depart!) == "12/31" && Fmt.time(it.rows[1].depart!, calendar: utc) == "8:00 AM", "leaves Quebec City Dec 31 at 8:00")
+    check(day(it.rows[2].arrive!) == "1/2" && Fmt.time(it.rows[2].arrive!, calendar: utc) == "2:38 PM", "home Jan 2 at 2:38 PM, got \(day(it.rows[2].arrive!)) \(Fmt.time(it.rows[2].arrive!, calendar: utc))")
+    check(it.rows[2].lateBy == 0 && close(it.rows[2].earlyBy, (8 * 60 + 12) * 60, within: 1), "8 h 12 min to spare")
+    check(it.rows[2].roadNights == 2 && it.nights == 9 && it.dayCount == 10, "nine nights, ten days: \(it.nights), \(it.dayCount)")
+    check(trip.stops[1].nights == 0, "the trip itself is not changed")
+
+    // A tighter target: four nights would get home late, so three.
+    trip.stops[2].arriveBy = utc.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 12))!
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].nights == 3 && day(it.rows[2].arrive!) == "12/31" && it.rows[2].lateBy == 0, "never holds so long that you are late: nights \(it.rows[1].nights), home \(day(it.rows[2].arrive!))")
+
+    // A target that cannot be met is reported, with nothing held.
+    trip.stops[2].arriveBy = utc.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 12))!
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].heldNights == 0 && it.rows[2].lateBy > 86_400, "a missed target is late, not held")
+
+    // Nights the traveler already planned are kept and added to.
+    trip.stops[1].nights = 2
+    trip.stops[2].arriveBy = utc.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 22, minute: 50))!
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].nights == 5 && it.rows[1].heldNights == 3 && day(it.rows[2].arrive!) == "1/2", "planned nights plus held nights: \(it.rows[1].nights) = 2 + \(it.rows[1].heldNights)")
+
+    // A fixed leave time is the traveler's own decision; nothing is held.
+    trip.stops[1].nights = 0
+    trip.stops[1].departAt = utc.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 9))!
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].heldNights == 0 && it.rows[1].nights == 2 && day(it.rows[2].arrive!) == "12/30" && it.rows[2].earlyBy > 86_400, "a fixed leave time wins over holding")
+    trip.stops[1].departAt = nil
+
+    // Spare days never go to a gas stop.
+    trip.stops[1].kind = .fuel
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].heldNights == 0 && it.rows[2].earlyBy > 86_400, "no nights at a fuel stop")
+    trip.stops[1].kind = .waypoint
+
+    // With hotels placed on the way home, the spare days still go to Quebec City.
+    var placed = trip
+    let mid = Coordinate(lat: 40.0, lon: -77.0)
+    placed.stops.insert(Stop(name: "Hotel A", coordinate: mid, kind: .lodging, nights: 1), at: 2)
+    placed.stops.insert(Stop(name: "Hotel B", coordinate: mid, kind: .lodging, nights: 1), at: 3)
+    placed.legs = [trip.legs[0], leg(quebec, mid, hours: 7, miles: 450), leg(mid, mid, hours: 7, miles: 450), leg(mid, atlanta, hours: 6 + 38.0 / 60, miles: 450)]
+    it = ItineraryBuilder.build(placed, calendar: utc)
+    check(it.rows[1].heldNights == 5 && it.rows[2].heldNights == 0 && it.rows[3].heldNights == 0 && day(it.rows[4].arrive!) == "1/2" && it.roadNights == 2,
+          "spare days go to the place, not the roadside hotel: QC \(it.rows[1].heldNights), home \(day(it.rows[4].arrive!))")
+
+    // A modest overrun is a warning, not a night.
+    var short = trip
+    short.stops[2].arriveBy = nil
+    short.legs = [leg(atlanta, quebec, hours: 8.5, miles: 500), leg(quebec, atlanta, hours: 1, miles: 60)]
+    short.stops[1].nights = 1
+    it = ItineraryBuilder.build(short, calendar: utc)
+    check(it.rows[1].roadNights == 0 && it.rows[1].day == 1 && it.longDays.count == 1, "8.5 h on a 7 h limit is one long day")
+    short.legs[0] = leg(atlanta, quebec, hours: 9.5, miles: 560)
+    it = ItineraryBuilder.build(short, calendar: utc)
+    check(it.rows[1].roadNights == 1 && it.rows[1].day == 2 && it.longDays.isEmpty, "9.5 h is split")
+
+    // Driving past midnight lands on the next date.
+    var late = short
+    late.settings.maxDriveHoursPerDay = 14
+    late.stops[0].departAt = utc.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 18))!
+    late.legs[0] = leg(atlanta, quebec, hours: 8, miles: 480)
+    it = ItineraryBuilder.build(late, calendar: utc)
+    check(it.rows[1].day == 2 && day(it.day(2)!.date) == "12/25" && it.rows[1].startsDay, "a 2 AM arrival is on the next day")
+
+    // Smart plan still finds the places to sleep.
+    let nights = SmartPlanner.suggestions(for: trip, calendar: utc).filter { $0.kind == .overnight }
+    check(nights.count == 4, "smart plan suggests the four road nights, got \(nights.count)")
+}
+
 // MARK: Itinerary
 
 do {
@@ -428,6 +532,8 @@ do {
     trip.settings.departMinutes = 8 * 60
     trip.settings.rooms = 1
     trip.settings.lodgingPerNight = 100
+    // These checks are about fixed times, so keep the whole drive in one day.
+    trip.settings.maxDriveHoursPerDay = 14
     trip.stops = [
         Stop(name: "Atlanta", coordinate: atlanta, kind: .start),
         Stop(name: "Nashville", coordinate: nashville, kind: .waypoint, dwellMinutes: 30),
