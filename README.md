@@ -21,7 +21,7 @@ A road trip planner for iPhone (iOS 26 or later). Native SwiftUI, Apple Maps for
 - `Mileway/Engine/` - planning logic, Foundation only. Runs and is tested on any machine.
 - `Mileway/Services/` - storage, Apple Maps routing and search, location.
 - `Mileway/Views/` - screens.
-- `ci/engine-tests/` - 147 checks on the engine.
+- `ci/engine-tests/` - 160 checks on the engine.
 - `.github/workflows/build.yml` - a push to `main` tests the engine, archives, and uploads to TestFlight.
 
 ## Working rule

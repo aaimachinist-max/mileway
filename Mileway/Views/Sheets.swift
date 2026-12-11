@@ -8,6 +8,14 @@ struct PlaceSearchSheet: View {
     let title: String
     var allowCurrentLocation: Bool = false
     var near: Coordinate? = nil
+    /// Centre and reach of an "in this area" search. Nil hides that option.
+    var center: Coordinate? = nil
+    var radiusMeters: Double = 30_000
+    var canSearchRoute: Bool = false
+    /// Called with every match when a search finds more than one place.
+    var onResults: (([Place], String) -> Void)? = nil
+    /// Called when the traveler asks to search the whole route for the typed words.
+    var onRouteSearch: ((String) -> Void)? = nil
     let onPick: (Place) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -23,10 +31,13 @@ struct PlaceSearchSheet: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("City, address or place", text: $text)
+                    TextField(onResults == nil ? "City, address or place" : "Place, address, or \"halal Indian restaurants\"", text: $text)
                         .focused($focused)
                         .autocorrectionDisabled()
                         .submitLabel(.search)
+                        .onSubmit {
+                            if !query.isEmpty, onResults != nil, center != nil { searchArea() }
+                        }
                     if !text.isEmpty {
                         Button {
                             text = ""
@@ -53,6 +64,23 @@ struct PlaceSearchSheet: View {
                         } label: {
                             Label("Current location", systemImage: "location.fill")
                                 .font(.body.weight(.medium))
+                        }
+                    }
+                    if !query.isEmpty, onResults != nil, center != nil {
+                        Button {
+                            searchArea()
+                        } label: {
+                            Label("Search \"\(query)\" in this area", systemImage: "magnifyingglass.circle.fill")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                    if !query.isEmpty, canSearchRoute, let onRouteSearch {
+                        Button {
+                            onRouteSearch(query)
+                            dismiss()
+                        } label: {
+                            Label("Search \"\(query)\" along my route", systemImage: "road.lanes")
+                                .font(.body.weight(.semibold))
                         }
                     }
                     ForEach(completer.results, id: \.self) { result in
@@ -98,16 +126,45 @@ struct PlaceSearchSheet: View {
         }
     }
 
+    private var query: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func pick(_ result: MKLocalSearchCompletion) {
         busy = true
         Task {
-            let place = await PlaceSearch.resolve(result)
+            let places = await PlaceSearch.resolve(result, center: center ?? near, radiusMeters: radiusMeters)
             busy = false
-            if let place {
+            if places.count > 1, let onResults {
+                // A "search nearby" suggestion: hand back every match.
+                onResults(places, result.title)
+                dismiss()
+            } else if let place = places.first {
                 onPick(place)
                 dismiss()
             } else {
                 message = "Couldn't load that place. Check your connection and try again."
+            }
+        }
+    }
+
+    /// Search the visible map area for the typed words, as a description rather than a name.
+    private func searchArea() {
+        guard let center, let onResults else { return }
+        let words = query
+        busy = true
+        Task {
+            var places = await PlaceSearch.nearby(kind: .waypoint, center: center, radiusMeters: radiusMeters, limit: 25, query: words)
+            if places.isEmpty {
+                // Nothing in view: look further out before giving up.
+                places = await PlaceSearch.nearby(kind: .waypoint, center: center, radiusMeters: max(60_000, radiusMeters * 3), limit: 25, query: words)
+            }
+            busy = false
+            if places.isEmpty {
+                message = "Nothing found for \"\(words)\" around here. Try other words, or search along your route."
+            } else {
+                onResults(places, words)
+                dismiss()
             }
         }
     }

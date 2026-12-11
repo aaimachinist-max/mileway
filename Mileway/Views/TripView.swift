@@ -112,6 +112,8 @@ struct TripView: View {
     @State private var routeOptionsLoading = false
     @State private var steering = false
     @State private var mapCenter: Coordinate?
+    @State private var mapRadius: Double = 30_000
+    @State private var searchTitle: String?
     @AppStorage("mapKind") private var mapKind = "standard"
     @AppStorage("mapTraffic") private var mapTraffic = false
     @State private var tappedFeature: MapFeature?
@@ -199,7 +201,11 @@ struct TripView: View {
             }
         }
         .sheet(isPresented: $showMapSearch) {
-            PlaceSearchSheet(title: "Search the map", near: trip.stops.last?.coordinate) { place in
+            PlaceSearchSheet(title: "Search the map", near: mapCenter ?? trip.stops.last?.coordinate,
+                             center: mapCenter ?? trip.stops.last?.coordinate, radiusMeters: mapRadius,
+                             canSearchRoute: itinerary.totalMeters > 0,
+                             onResults: { places, title in showResults(places, title: title) },
+                             onRouteSearch: { words in exploreText(words) }) { place in
                 show(place)
             }
         }
@@ -317,6 +323,8 @@ struct TripView: View {
         }
         .onMapCameraChange(frequency: .onEnd) { context in
             mapCenter = Coordinate(context.region.center)
+            // Half the visible height, in meters, kept within sensible search sizes.
+            mapRadius = max(3_000, min(120_000, context.region.span.latitudeDelta * 111_000 / 2))
         }
         .mapControls {
             MapCompass()
@@ -608,10 +616,18 @@ struct TripView: View {
                     },
                     onRefresh: { store.route(tripID, force: true) })
         case .explore:
-            ExploreTab(selectedKind: exploreKind, results: exploreResults, searching: exploring,
+            ExploreTab(selectedKind: exploreKind, searchTitle: searchTitle, results: exploreResults, searching: exploring,
                        added: addedPlaceIDs, selectedID: selectedPlace?.id,
                        hasRoute: itinerary.totalMeters > 0,
                        onKind: { explore($0) },
+                       onSearch: { showMapSearch = true },
+                       onClearSearch: {
+                           exploreTask?.cancel()
+                           searchTitle = nil
+                           exploreResults = []
+                           exploring = false
+                           selectedPlace = nil
+                       },
                        onAdd: { add($0) },
                        onFocus: { focus($0) })
         case .budget:
@@ -709,9 +725,58 @@ struct TripView: View {
         }
     }
 
+    /// Show several places found by a free-text search, on the map and in the Explore list.
+    private func showResults(_ found: [Place], title: String) {
+        exploreTask?.cancel()
+        var places = found
+        if let trip = store.trip(tripID) {
+            let line = RouteLine(trip: trip)
+            for i in places.indices {
+                if let near = line.nearest(to: places[i].coordinate) {
+                    places[i].routeMeters = near.routeMeters
+                    places[i].offMeters = near.offMeters
+                }
+            }
+        }
+        exploreKind = nil
+        exploring = false
+        selectedPlace = nil
+        selectedFromTap = false
+        tappedFeature = nil
+        searchTitle = title
+        exploreResults = places
+        tab = .explore
+        if detent == .peek { detent = .half }
+    }
+
+    /// Search the whole route for typed words such as "halal Indian restaurants".
+    private func exploreText(_ words: String) {
+        exploreTask?.cancel()
+        guard let trip = store.trip(tripID) else { return }
+        let line = RouteLine(trip: trip)
+        guard !line.isEmpty else {
+            notice = "The route is still loading. Try again in a moment."
+            return
+        }
+        selectedPlace = nil
+        exploreResults = []
+        exploreKind = nil
+        searchTitle = words
+        exploring = true
+        tab = .explore
+        if detent == .peek { detent = .half }
+        exploreTask = Task {
+            await PlaceSearch.alongRoute(kind: .waypoint, line: line, query: words) { places in
+                exploreResults = places
+            }
+            if !Task.isCancelled { exploring = false }
+        }
+    }
+
     private func explore(_ kind: StopKind) {
         exploreTask?.cancel()
         selectedPlace = nil
+        searchTitle = nil
         exploreResults = []
         if exploreKind == kind {
             // Tapping the active chip clears the search.
@@ -1033,12 +1098,15 @@ struct StopRow: View {
 
 struct ExploreTab: View {
     let selectedKind: StopKind?
+    var searchTitle: String? = nil
     let results: [Place]
     let searching: Bool
     let added: Set<UUID>
     let selectedID: UUID?
     let hasRoute: Bool
     let onKind: (StopKind) -> Void
+    var onSearch: () -> Void = {}
+    var onClearSearch: () -> Void = {}
     let onAdd: (Place) -> Void
     let onFocus: (Place) -> Void
 
@@ -1046,6 +1114,15 @@ struct ExploreTab: View {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    Button(action: onSearch) {
+                        Label("Search", systemImage: "magnifyingglass")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .foregroundStyle(Theme.accent)
+                            .background(Theme.accent.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     ForEach(StopKind.explorable, id: \.self) { kind in
                         let active = kind == selectedKind
                         Button {
@@ -1066,12 +1143,29 @@ struct ExploreTab: View {
                 .padding(.vertical, 4)
             }
 
-            if !hasRoute {
+            if let searchTitle {
+                HStack(spacing: 8) {
+                    Text("Results for \"\(searchTitle)\"")
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(action: onClearSearch) {
+                        Label("Clear", systemImage: "xmark.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            if !hasRoute && searchTitle == nil {
                 ContentUnavailableView("No route yet", systemImage: "map",
                                        description: Text("Add a start and a destination, then explore what's along the way."))
-            } else if selectedKind == nil {
+            } else if selectedKind == nil && searchTitle == nil {
                 ContentUnavailableView("What's along the way?", systemImage: "sparkle.magnifyingglass",
-                                       description: Text("Pick a category to search the whole length of your route."))
+                                       description: Text("Pick a category, or tap Search and describe what you want, like \"halal Indian restaurants\"."))
             } else if results.isEmpty && searching {
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.large)
@@ -1080,7 +1174,7 @@ struct ExploreTab: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if results.isEmpty {
                 ContentUnavailableView("Nothing found", systemImage: "mappin.slash",
-                                       description: Text("No matches close to this route. Try another category."))
+                                       description: Text(searchTitle == nil ? "No matches close to this route. Try another category." : "No matches close to this route. Try other words."))
             } else {
                 List {
                     ForEach(results) { place in
@@ -1135,9 +1229,13 @@ struct ExploreTab: View {
     }
 
     private func detail(_ place: Place) -> String {
-        var parts = ["Mile \(Int(Geo.miles(place.routeMeters)))"]
-        parts.append(place.detourMinutes <= 1 ? "on your route" : "about \(place.detourMinutes) min detour")
+        var parts: [String] = []
+        if hasRoute && place.offMeters < 80_000 {
+            parts.append("Mile \(Int(Geo.miles(place.routeMeters)))")
+            parts.append(place.detourMinutes <= 1 ? "on your route" : "about \(place.detourMinutes) min detour")
+        }
         if !place.locality.isEmpty { parts.append(place.locality) }
+        if parts.isEmpty { parts.append(place.address.isEmpty ? "Tap to see it on the map" : place.address) }
         return parts.joined(separator: " · ")
     }
 }

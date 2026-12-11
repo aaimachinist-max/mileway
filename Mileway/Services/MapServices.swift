@@ -138,12 +138,21 @@ enum PlaceSearch {
                      phone: item.phoneNumber ?? "", website: item.url?.absoluteString ?? "", mapItem: item)
     }
 
-    /// Turn a search-as-you-type suggestion into a real place.
-    static func resolve(_ completion: MKLocalSearchCompletion) async -> Place? {
+    /// Turn a search-as-you-type suggestion into places. A suggestion for one
+    /// place gives one result; a "search nearby" suggestion such as "Indian
+    /// Restaurants" gives every match around `center`.
+    static func resolve(_ completion: MKLocalSearchCompletion, center: Coordinate? = nil, radiusMeters: Double = 30_000) async -> [Place] {
         let request = MKLocalSearch.Request(completion: completion)
-        guard let response = try? await MKLocalSearch(request: request).start(),
-              let item = response.mapItems.first else { return nil }
-        return place(from: item)
+        if let center {
+            request.region = MKCoordinateRegion(center: center.cl, latitudinalMeters: radiusMeters * 2, longitudinalMeters: radiusMeters * 2)
+        }
+        guard let response = try? await MKLocalSearch(request: request).start() else { return [] }
+        var places = response.mapItems.map { place(from: $0) }
+        if let center {
+            for i in places.indices { places[i].offMeters = Geo.distance(center, places[i].coordinate) }
+            if places.count > 1 { places.sort { $0.offMeters < $1.offMeters } }
+        }
+        return Array(places.prefix(25))
     }
 
     /// Places around a point, nearest first. Searches for `query` when given
@@ -185,20 +194,22 @@ enum PlaceSearch {
 
     /// Search the whole length of a trip for one kind of place. Calls `onUpdate`
     /// with the growing list (in route order) as each stretch comes back.
-    static func alongRoute(kind: StopKind, line: RouteLine, onUpdate: ([Place]) -> Void) async {
+    static func alongRoute(kind: StopKind, line: RouteLine, query: String? = nil, onUpdate: ([Place]) -> Void) async {
         guard !line.isEmpty else { return }
+        let custom = !(query ?? "").trimmingCharacters(in: .whitespaces).isEmpty
         let miles = Geo.miles(line.totalMeters)
         let count = max(2, min(8, Int(miles / 45) + 1))
         let spacing = line.totalMeters / Double(count)
         let radius = max(6_000, min(30_000, spacing / 2))
         let wide: Set<StopKind> = [.attraction, .park, .scenic, .lodging]
-        let maxOff = wide.contains(kind) ? 30_000.0 : 9_000.0
+        // A specific request ("halal Indian restaurants") is worth a longer detour than "gas".
+        let maxOff = wide.contains(kind) || custom ? 30_000.0 : 9_000.0
 
         var seen = Set<String>()
         var all: [Place] = []
         for sample in line.samples(count: count) {
             if Task.isCancelled { return }
-            let found = await nearby(kind: kind, center: sample.coordinate, radiusMeters: radius, limit: 10)
+            let found = await nearby(kind: kind, center: sample.coordinate, radiusMeters: custom ? max(radius, 20_000) : radius, limit: 10, query: query)
             if Task.isCancelled { return }
             for var p in found {
                 let key = "\(p.name)|\(Int(p.coordinate.lat * 1000))|\(Int(p.coordinate.lon * 1000))"
@@ -237,7 +248,8 @@ final class SearchCompleter: NSObject, MKLocalSearchCompleterDelegate {
     override init() {
         super.init()
         completer.delegate = self
-        completer.resultTypes = [.address, .pointOfInterest]
+        // .query adds suggestions like "Indian Restaurants - Search Nearby".
+        completer.resultTypes = [.address, .pointOfInterest, .query]
     }
 
     func update(_ text: String, near: Coordinate? = nil) {

@@ -361,6 +361,19 @@ do {
     c = p("find a hotel for the night near Shenandoah")
     check(c.action == .addCategory && c.kind == .lodging && c.anchor == .nearStop(3), "hotel for the night is a search, not a nights change: \(c)")
 
+    c = p("find halal Indian restaurants near Roanoke")
+    check(c.action == .addCategory && c.kind == .food && c.search == "halal indian restaurants" && c.anchor == .nearStop(2), "describing words are kept: \(c)")
+    c = p("find a Shell gas station ahead")
+    check(c.kind == .fuel && c.search == "shell gas", "brand with a category: '\(c.search)'")
+    c = p("nearest vegan cafe")
+    check(c.kind == .coffee && c.search == "vegan cafe" && c.anchor == .nearMe, "vegan cafe: \(c)")
+    c = p("add a pet friendly hotel around mile 200")
+    check(c.kind == .lodging && c.search == "pet friendly hotel" && c.anchor == .mile(200), "pet friendly hotel: \(c)")
+    for plain in ["Find me the nearest gas station that is along the highway and add it to the trip", "add a coffee stop near Roanoke",
+                  "I need a hotel around mile 300", "find lunch halfway", "where's the next rest area?", "find an EV charger near me",
+                  "find a hotel for the night near Shenandoah", "Add a playground", "find a good place to eat"] {
+        check(p(plain).search == "", "a plain category request has no extra search words: '\(plain)' gave '\(p(plain).search)'")
+    }
     c = p("add Nashville")
     check(c.action == .addPlace && c.search == "nashville" && c.anchor == .best, "add a city: \(c)")
     c = p("Add Buc-ee's near Roanoke")

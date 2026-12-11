@@ -167,6 +167,31 @@ enum CommandParser {
         return s.trimmingCharacters(in: .whitespaces)
     }
 
+    private static let kindTokens: Set<String> = {
+        var out = Set<String>()
+        for (_, words) in kindWords {
+            for phrase in words { for token in phrase.split(separator: " ") { out.insert(String(token)) } }
+        }
+        return out
+    }()
+
+    private static let plainWords: Set<String> = [
+        "that", "is", "are", "which", "who", "on", "my", "our", "route", "highway", "way", "road", "for", "with", "of", "good", "nice",
+        "best", "great", "place", "places", "spot", "spots", "stop", "stops", "station", "stations", "night", "tonight", "today",
+        "halfway", "midway", "middle", "mile", "miles", "mi", "ahead", "nearby", "next", "here", "now", "around", "where", "where's",
+        "wheres", "there", "any", "it", "trip", "us", "we", "i", "need", "want", "one", "store", "shop", "something", "somewhere",
+        "open", "quick", "please", "and", "or", "in", "at", "by", "from", "then", "also", "up", "stay", "sleep", "grab", "get",
+        "the", "a", "an", "me", "some", "to", "find", "add", "near", "closest", "nearest",
+    ]
+
+    /// The describing words of a category request ("halal indian restaurants"),
+    /// or "" when the request is only the category ("a gas station").
+    static func descriptiveQuery(_ t: String) -> String {
+        let words = placeQuery(t).split(separator: " ").map(String.init).filter { !plainWords.contains($0) && Double($0) == nil }
+        let extras = words.filter { !kindTokens.contains($0) }
+        return extras.isEmpty ? "" : words.joined(separator: " ")
+    }
+
     static func parse(_ text: String, stopNames: [String]) -> TripCommand {
         let t = normalize(text)
         var cmd = TripCommand()
@@ -211,6 +236,8 @@ enum CommandParser {
         if let kind {
             cmd.action = .addCategory
             cmd.kind = kind
+            // "halal Indian restaurants" or "Shell gas station": keep the describing words.
+            cmd.search = descriptiveQuery(t)
             return cmd
         }
 
