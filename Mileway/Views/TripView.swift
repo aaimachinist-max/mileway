@@ -106,6 +106,9 @@ struct TripView: View {
     @State private var showSmartPlan = false
     @State private var showAssistant = false
     @State private var showMapSearch = false
+    @State private var tappedFeature: MapFeature?
+    @State private var detailItem: MKMapItem?
+    @State private var selectedFromTap = false
     @State private var confirmDelete = false
     @State private var exploreKind: StopKind?
     @State private var exploreResults: [Place] = []
@@ -172,6 +175,7 @@ struct TripView: View {
             if !Task.isCancelled { withAnimation { notice = nil } }
         }
         .onDisappear { exploreTask?.cancel() }
+        .mapItemDetailSheet(item: $detailItem)
         .sheet(item: $editingStop) { stop in
             StopEditorSheet(tripID: tripID, stop: stop)
         }
@@ -236,11 +240,11 @@ struct TripView: View {
         let casing = StrokeStyle(lineWidth: 9, lineCap: .round, lineJoin: .round)
         // A place found with the map search, shown until it is added or dismissed.
         var searched: [Place] = []
-        if let p = selectedPlace, !exploreResults.contains(where: { $0.id == p.id }), !addedPlaceIDs.contains(p.id) {
+        if let p = selectedPlace, !selectedFromTap, !exploreResults.contains(where: { $0.id == p.id }), !addedPlaceIDs.contains(p.id) {
             searched = [p]
         }
 
-        return Map(position: $camera) {
+        return Map(position: $camera, selection: featureBinding) {
             ForEach(lines) { line in
                 MapPolyline(coordinates: line.coordinates)
                     .stroke(line.dashed ? Color.clear : Color.white, style: casing)
@@ -251,6 +255,7 @@ struct TripView: View {
                 Annotation(place.name, coordinate: place.coordinate.cl) {
                     PlaceDot(kind: place.kind, selected: selectedPlace?.id == place.id)
                         .onTapGesture {
+                            selectedFromTap = false
                             withAnimation { selectedPlace = place }
                         }
                 }
@@ -270,10 +275,32 @@ struct TripView: View {
             UserAnnotation()
         }
         .mapStyle(.standard(elevation: .realistic))
+        // Shops, restaurants, parks and other places on the map can be tapped, as in Apple Maps.
+        .mapFeatureSelectionDisabled { feature in
+            feature.kind != MapFeature.FeatureKind.pointOfInterest
+        }
         .mapControls {
             MapCompass()
             MapScaleView()
         }
+    }
+
+    /// Loads the place whenever a point of interest on the map is tapped.
+    private var featureBinding: Binding<MapFeature?> {
+        Binding(
+            get: { tappedFeature },
+            set: { feature in
+                tappedFeature = feature
+                guard let feature else { return }
+                Task {
+                    if let place = await PlaceSearch.place(for: feature) {
+                        show(place, fromTap: true)
+                    } else {
+                        withAnimation { notice = "Couldn't load that place. Check your connection." }
+                    }
+                }
+            }
+        )
     }
 
     private var mapButtons: some View {
@@ -338,6 +365,14 @@ struct TripView: View {
                         Text(placeDetail(place)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 6)
+                    if let item = place.mapItem {
+                        Button {
+                            detailItem = item
+                        } label: {
+                            Image(systemName: "info.circle").font(.title2)
+                        }
+                        .accessibilityLabel("Place details")
+                    }
                     if addedPlaceIDs.contains(place.id) {
                         Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(.green)
                     } else {
@@ -353,6 +388,7 @@ struct TripView: View {
                         }
                     }
                     Button {
+                        tappedFeature = nil
                         withAnimation { selectedPlace = nil }
                     } label: {
                         Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.tertiary)
@@ -379,16 +415,21 @@ struct TripView: View {
     }
 
     /// Show a searched place on the map with a card offering to add it.
-    private func show(_ found: Place) {
+    private func show(_ found: Place, fromTap: Bool = false) {
         var place = found
         if let trip = store.trip(tripID), let near = RouteLine(trip: trip).nearest(to: place.coordinate) {
             place.routeMeters = near.routeMeters
             place.offMeters = near.offMeters
         }
         if detent == .full { detent = .half }
+        selectedFromTap = fromTap
+        if !fromTap { tappedFeature = nil }
         withAnimation {
             selectedPlace = place
-            camera = .region(MKCoordinateRegion(center: place.coordinate.cl, latitudinalMeters: 12_000, longitudinalMeters: 12_000))
+            // A tapped place is already on screen, so the map stays where it is.
+            if !fromTap {
+                camera = .region(MKCoordinateRegion(center: place.coordinate.cl, latitudinalMeters: 12_000, longitudinalMeters: 12_000))
+            }
         }
     }
 
@@ -519,6 +560,8 @@ struct TripView: View {
 
     private func focus(_ place: Place) {
         if detent == .full { detent = .half }
+        selectedFromTap = false
+        tappedFeature = nil
         withAnimation {
             selectedPlace = place
             camera = .region(MKCoordinateRegion(center: place.coordinate.cl, latitudinalMeters: 9_000, longitudinalMeters: 9_000))

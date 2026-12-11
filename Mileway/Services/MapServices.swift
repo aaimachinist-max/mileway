@@ -1,6 +1,7 @@
 import Foundation
 import CoreLocation
 import MapKit
+import SwiftUI
 import Observation
 
 extension Coordinate {
@@ -77,6 +78,8 @@ struct Place: Identifiable, Hashable {
     /// How far along the trip this place is, and how far off the road.
     var routeMeters: Double = 0
     var offMeters: Double = 0
+    /// Apple's own record for the place, used to show its full info card.
+    var mapItem: MKMapItem? = nil
 
     func asStop(kind override: StopKind? = nil) -> Stop {
         let k = override ?? kind
@@ -110,7 +113,7 @@ enum PlaceSearch {
         let name = item.name ?? pm.locality ?? "Pinned place"
         return Place(name: name, address: pm.title ?? "", locality: pm.locality ?? "",
                      coordinate: Coordinate(pm.coordinate), kind: resolved,
-                     phone: item.phoneNumber ?? "", website: item.url?.absoluteString ?? "")
+                     phone: item.phoneNumber ?? "", website: item.url?.absoluteString ?? "", mapItem: item)
     }
 
     /// Turn a search-as-you-type suggestion into a real place.
@@ -186,6 +189,13 @@ enum PlaceSearch {
             all.sort { $0.routeMeters < $1.routeMeters }
             onUpdate(all)
         }
+    }
+
+    /// The place behind a point of interest tapped on the map.
+    static func place(for feature: MapFeature) async -> Place? {
+        let request = MKMapItemRequest(feature: feature)
+        guard let item = try? await request.mapItem else { return nil }
+        return place(from: item)
     }
 
     static func openDirections(to stop: Stop) {
