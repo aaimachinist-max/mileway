@@ -105,6 +105,7 @@ struct TripView: View {
     @State private var showSettings = false
     @State private var showSmartPlan = false
     @State private var showAssistant = false
+    @State private var showMapSearch = false
     @State private var confirmDelete = false
     @State private var exploreKind: StopKind?
     @State private var exploreResults: [Place] = []
@@ -181,6 +182,11 @@ struct TripView: View {
                 withAnimation { camera = .automatic }
             }
         }
+        .sheet(isPresented: $showMapSearch) {
+            PlaceSearchSheet(title: "Search the map", near: trip.stops.last?.coordinate) { place in
+                show(place)
+            }
+        }
         .sheet(isPresented: $showSettings) {
             TripSettingsSheet(tripID: tripID)
         }
@@ -228,6 +234,11 @@ struct TripView: View {
         let solid = StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
         let dashed = StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round, dash: [2, 9])
         let casing = StrokeStyle(lineWidth: 9, lineCap: .round, lineJoin: .round)
+        // A place found with the map search, shown until it is added or dismissed.
+        var searched: [Place] = []
+        if let p = selectedPlace, !exploreResults.contains(where: { $0.id == p.id }), !addedPlaceIDs.contains(p.id) {
+            searched = [p]
+        }
 
         return Map(position: $camera) {
             ForEach(lines) { line in
@@ -244,6 +255,11 @@ struct TripView: View {
                         }
                 }
                 .annotationTitles(.hidden)
+            }
+            ForEach(searched) { place in
+                Annotation(place.name, coordinate: place.coordinate.cl) {
+                    PlaceDot(kind: place.kind, selected: true)
+                }
             }
             ForEach(marks) { mark in
                 Annotation(mark.stop.name, coordinate: mark.stop.coordinate.cl, anchor: .bottom) {
@@ -289,6 +305,22 @@ struct TripView: View {
     @ViewBuilder
     private var topOverlay: some View {
         VStack(spacing: 8) {
+            Button {
+                showMapSearch = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.subheadline.weight(.semibold))
+                    Text("Search the map").font(.subheadline)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search the map")
             if let notice {
                 Text(notice)
                     .font(.footnote.weight(.semibold))
@@ -335,9 +367,29 @@ struct TripView: View {
     }
 
     private func placeDetail(_ place: Place) -> String {
-        var parts = ["Mile \(Int(Geo.miles(place.routeMeters)))"]
-        parts.append(place.detourMinutes <= 1 ? "right on your route" : "about \(place.detourMinutes) min detour")
-        return parts.joined(separator: " · ")
+        let detour = place.detourMinutes <= 1 ? "right on your route" : "about \(place.detourMinutes) min detour"
+        if exploreResults.contains(where: { $0.id == place.id }) {
+            return "Mile \(Int(Geo.miles(place.routeMeters))) · \(detour)"
+        }
+        // Found by searching: say where it is, and the detour when it is near the route.
+        var parts: [String] = []
+        if !place.address.isEmpty { parts.append(place.address) }
+        if place.routeMeters > 0 || place.offMeters > 0, place.offMeters < 80_000 { parts.append(detour) }
+        return parts.isEmpty ? "Tap Add to put it on your trip" : parts.joined(separator: " · ")
+    }
+
+    /// Show a searched place on the map with a card offering to add it.
+    private func show(_ found: Place) {
+        var place = found
+        if let trip = store.trip(tripID), let near = RouteLine(trip: trip).nearest(to: place.coordinate) {
+            place.routeMeters = near.routeMeters
+            place.offMeters = near.offMeters
+        }
+        if detent == .full { detent = .half }
+        withAnimation {
+            selectedPlace = place
+            camera = .region(MKCoordinateRegion(center: place.coordinate.cl, latitudinalMeters: 12_000, longitudinalMeters: 12_000))
+        }
     }
 
     // MARK: Panel
