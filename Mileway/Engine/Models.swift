@@ -114,6 +114,31 @@ struct Stop: Identifiable, Codable, Hashable, Sendable {
     var notes: String = ""
     var phone: String = ""
     var website: String = ""
+    /// A fixed date and time to leave this stop. When set, it replaces the
+    /// stop length and nights, which then follow from it.
+    var departAt: Date? = nil
+    /// A date and time the traveler wants to have arrived by. The plan warns when it will be missed.
+    var arriveBy: Date? = nil
+}
+
+extension Stop {
+    // Decoded by hand so trips saved by earlier versions still open.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        address = try c.decodeIfPresent(String.self, forKey: .address) ?? ""
+        coordinate = try c.decode(Coordinate.self, forKey: .coordinate)
+        kind = try c.decodeIfPresent(StopKind.self, forKey: .kind) ?? .waypoint
+        dwellMinutes = try c.decodeIfPresent(Int.self, forKey: .dwellMinutes) ?? 0
+        nights = try c.decodeIfPresent(Int.self, forKey: .nights) ?? 0
+        cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        phone = try c.decodeIfPresent(String.self, forKey: .phone) ?? ""
+        website = try c.decodeIfPresent(String.self, forKey: .website) ?? ""
+        departAt = try c.decodeIfPresent(Date.self, forKey: .departAt)
+        arriveBy = try c.decodeIfPresent(Date.self, forKey: .arriveBy)
+    }
 }
 
 /// One driven segment between two consecutive stops.

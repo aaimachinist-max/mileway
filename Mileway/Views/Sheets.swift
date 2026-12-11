@@ -503,12 +503,26 @@ struct StopEditorSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var draft: Stop
     @State private var overnight: Bool
+    @State private var fixedLeave: Bool
+    @State private var leaveAt: Date
+    @State private var fixedArrive: Bool
+    @State private var arriveAt: Date
 
-    init(tripID: UUID, stop: Stop) {
+    /// `plannedArrive` and `plannedLeave` are what the plan currently works out
+    /// for this stop; they are the starting values when a time is first fixed.
+    init(tripID: UUID, stop: Stop, plannedArrive: Date? = nil, plannedLeave: Date? = nil) {
         self.tripID = tripID
         self.original = stop
         _draft = State(initialValue: stop)
         _overnight = State(initialValue: stop.nights > 0)
+        _fixedLeave = State(initialValue: stop.departAt != nil)
+        _leaveAt = State(initialValue: stop.departAt ?? plannedLeave ?? plannedArrive ?? Date())
+        _fixedArrive = State(initialValue: stop.arriveBy != nil)
+        _arriveAt = State(initialValue: stop.arriveBy ?? plannedArrive ?? Date())
+    }
+
+    private var isLast: Bool {
+        store.trip(tripID)?.stops.last?.id == original.id
     }
 
     private var isFirst: Bool {
@@ -545,16 +559,47 @@ struct StopEditorSheet: View {
                     }
                 }
 
-                if !isFirst {
-                    Section("Time here") {
-                        Toggle("Stay overnight", isOn: $overnight.animation())
-                            .onChange(of: overnight) { _, on in
-                                if on && draft.nights < 1 { draft.nights = 1 }
+                if isFirst {
+                    Section {
+                        Toggle("Set when the trip leaves", isOn: $fixedLeave.animation())
+                        if fixedLeave {
+                            DatePicker("Leave", selection: $leaveAt, displayedComponents: [.date, .hourAndMinute])
+                        }
+                    } header: {
+                        Text("Leaving")
+                    } footer: {
+                        Text(fixedLeave ? "The whole plan starts from this date and time." : "Uses the trip's start date and your usual start time.")
+                    }
+                } else {
+                    Section {
+                        Toggle("Arrive by a set time", isOn: $fixedArrive.animation())
+                        if fixedArrive {
+                            DatePicker("Arrive by", selection: $arriveAt, displayedComponents: [.date, .hourAndMinute])
+                        }
+                        if !isLast {
+                            Toggle("Leave at a set time", isOn: $fixedLeave.animation())
+                            if fixedLeave {
+                                DatePicker("Leave", selection: $leaveAt, displayedComponents: [.date, .hourAndMinute])
                             }
-                        if overnight {
-                            Stepper("Nights: \(max(1, draft.nights))", value: $draft.nights, in: 1...30)
-                        } else {
-                            Stepper("Stop for \(Fmt.duration(Double(draft.dwellMinutes) * 60))", value: $draft.dwellMinutes, in: 0...720, step: 15)
+                        }
+                        if isLast || !fixedLeave {
+                            Toggle("Stay overnight", isOn: $overnight.animation())
+                                .onChange(of: overnight) { _, on in
+                                    if on && draft.nights < 1 { draft.nights = 1 }
+                                }
+                            if overnight {
+                                Stepper("Nights: \(max(1, draft.nights))", value: $draft.nights, in: 1...30)
+                            } else if !isLast {
+                                Stepper("Stop for \(Fmt.duration(Double(draft.dwellMinutes) * 60))", value: $draft.dwellMinutes, in: 0...720, step: 15)
+                            }
+                        }
+                    } header: {
+                        Text("Time here")
+                    } footer: {
+                        if fixedLeave && !isLast {
+                            Text("How long you stay, and any nights, follow from the leave time.")
+                        } else if fixedArrive {
+                            Text("The plan warns you if you would arrive after this.")
                         }
                     }
                 }
@@ -621,6 +666,8 @@ struct StopEditorSheet: View {
     private func apply() {
         var stop = draft
         stop.nights = overnight ? max(1, draft.nights) : 0
+        stop.departAt = fixedLeave && !isLast ? leaveAt : nil
+        stop.arriveBy = fixedArrive && !isFirst ? arriveAt : nil
         if stop.name.trimmingCharacters(in: .whitespaces).isEmpty { stop.name = original.name }
         store.update(tripID) { t in
             if let i = t.stops.firstIndex(where: { $0.id == original.id }) { t.stops[i] = stop }

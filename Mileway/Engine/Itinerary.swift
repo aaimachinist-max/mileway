@@ -16,6 +16,12 @@ struct ItineraryRow: Identifiable, Sendable {
     var estimated: Bool
     /// True for the first stop listed under a day header.
     var startsDay: Bool
+    /// Nights actually spent here: the stop's own count, or what a fixed leave time implies.
+    var nights: Int = 0
+    /// Seconds past the traveler's arrive-by time, when it will be missed.
+    var lateBy: Double = 0
+    /// True when the fixed leave time is earlier than the plan can get there.
+    var leavesBeforeArrival: Bool = false
 }
 
 struct DaySummary: Identifiable, Sendable {
@@ -47,7 +53,9 @@ enum ItineraryBuilder {
         var it = Itinerary()
         guard !trip.stops.isEmpty else { return it }
         let s = trip.settings
-        let dayZero = calendar.startOfDay(for: trip.startDate)
+        // A fixed leave time on the first stop is when the trip starts.
+        let tripStart = trip.stops[0].departAt ?? trip.startDate
+        let dayZero = calendar.startOfDay(for: tripStart)
 
         func dayStart(_ day: Int) -> Date {
             calendar.date(byAdding: .day, value: day - 1, to: dayZero) ?? dayZero.addingTimeInterval(Double(day - 1) * 86_400)
@@ -57,7 +65,7 @@ enum ItineraryBuilder {
         }
 
         var day = 1
-        var clock = departure(1)
+        var clock = trip.stops[0].departAt ?? departure(1)
         var perDay: [Int: (seconds: Double, meters: Double)] = [:]
         let lastIndex = trip.stops.count - 1
 
@@ -86,7 +94,23 @@ enum ItineraryBuilder {
             }
             row.startsDay = i == 0 || it.rows[i - 1].day != day
 
-            if stop.nights > 0 {
+            if i > 0, let target = stop.arriveBy, row.routed, clock > target.addingTimeInterval(60) {
+                row.lateBy = clock.timeIntervalSince(target)
+            }
+
+            if i > 0, i < lastIndex, let leave = stop.departAt {
+                // Fixed leave time: stay until then, however long that is.
+                if leave < clock.addingTimeInterval(-60) {
+                    row.leavesBeforeArrival = true
+                } else {
+                    let nightsHere = max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: clock), to: calendar.startOfDay(for: leave)).day ?? 0)
+                    row.nights = nightsHere
+                    it.nights += nightsHere
+                    day += nightsHere
+                    clock = leave
+                }
+            } else if stop.nights > 0 {
+                row.nights = stop.nights
                 it.nights += stop.nights
                 day += stop.nights
                 clock = max(clock, departure(day))
@@ -134,10 +158,11 @@ struct CostBreakdown: Sendable {
         c.gallons = s.mpg > 0 ? Geo.miles(itinerary.totalMeters) / s.mpg : 0
         c.fuel = c.gallons * s.gasPrice
         c.food = Double(c.people * c.days) * s.foodPerPersonPerDay
-        for stop in trip.stops {
-            if stop.nights > 0 {
+        for (i, stop) in trip.stops.enumerated() {
+            let nights = i < itinerary.rows.count ? itinerary.rows[i].nights : stop.nights
+            if nights > 0 {
                 // A price typed on the stop is the whole stay; otherwise use the nightly rate.
-                c.lodging += stop.cost > 0 ? stop.cost : Double(stop.nights * max(1, s.rooms)) * s.lodgingPerNight
+                c.lodging += stop.cost > 0 ? stop.cost : Double(nights * max(1, s.rooms)) * s.lodgingPerNight
             } else {
                 c.stops += stop.cost
             }

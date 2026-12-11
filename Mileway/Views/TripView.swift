@@ -114,6 +114,8 @@ struct TripView: View {
     @State private var mapCenter: Coordinate?
     @State private var mapRadius: Double = 30_000
     @State private var searchTitle: String?
+    @State private var weather = WeatherStore()
+    @State private var showWeather = false
     @AppStorage("mapKind") private var mapKind = "standard"
     @AppStorage("mapTraffic") private var mapTraffic = false
     @State private var tappedFeature: MapFeature?
@@ -189,9 +191,16 @@ struct TripView: View {
             if !Task.isCancelled { withAnimation { notice = nil } }
         }
         .onDisappear { exploreTask?.cancel() }
+        .task(id: trip.stops.filter { $0.kind != .via }.map { Weather.cacheKey($0.coordinate) }.joined(separator: "|")) {
+            await weather.refresh(trip.stops.filter { $0.kind != .via }.map(\.coordinate))
+        }
+        .sheet(isPresented: $showWeather) {
+            WeatherSheet(tripID: tripID, weather: weather)
+        }
         .mapItemDetailSheet(item: $detailItem)
         .sheet(item: $editingStop) { stop in
-            StopEditorSheet(tripID: tripID, stop: stop)
+            let row = itinerary.rows.first { $0.id == stop.id }
+            StopEditorSheet(tripID: tripID, stop: stop, plannedArrive: row?.arrive, plannedLeave: row?.depart)
         }
         .sheet(isPresented: $showAddStop) {
             PlaceSearchSheet(title: "Add a stop", near: trip.stops.last?.coordinate) { place in
@@ -600,7 +609,8 @@ struct TripView: View {
     private func tabContent(_ trip: Trip, _ itinerary: Itinerary, _ cost: CostBreakdown) -> some View {
         switch tab {
         case .plan:
-            PlanTab(trip: trip, itinerary: itinerary, routing: store.isRouting(tripID),
+            PlanTab(trip: trip, itinerary: itinerary, routing: store.isRouting(tripID), weather: weather.places,
+                    onWeather: { showWeather = true },
                     onSelect: { editingStop = $0 },
                     onAdd: { showAddStop = true },
                     onSmart: { showSmartPlan = true },
@@ -650,6 +660,11 @@ struct TripView: View {
                     showSettings = true
                 } label: {
                     Label("Trip settings", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    showWeather = true
+                } label: {
+                    Label("Weather", systemImage: "cloud.sun.fill")
                 }
                 Button {
                     optimize()
@@ -861,6 +876,8 @@ struct PlanTab: View {
     let trip: Trip
     let itinerary: Itinerary
     let routing: Bool
+    var weather: [String: PlaceWeather] = [:]
+    var onWeather: () -> Void = {}
     let onSelect: (Stop) -> Void
     let onAdd: () -> Void
     let onSmart: () -> Void
@@ -869,6 +886,18 @@ struct PlanTab: View {
     let onMove: (IndexSet, Int) -> Void
     let onDelete: (IndexSet) -> Void
     let onRefresh: () -> Void
+
+    private var alertStops: Int {
+        trip.stops.filter { $0.kind != .via && !(weather[Weather.cacheKey($0.coordinate)]?.alerts.isEmpty ?? true) }.count
+    }
+
+    /// The forecast for the day this stop is reached.
+    private func forecast(for row: ItineraryRow) -> DayWeather? {
+        let stop = trip.stops[row.index]
+        guard stop.kind != .via, let when = row.arrive ?? row.depart,
+              let place = weather[Weather.cacheKey(stop.coordinate)] else { return nil }
+        return Weather.day(when, in: place.days)
+    }
 
     var body: some View {
         List {
@@ -928,6 +957,23 @@ struct PlanTab: View {
                 .plainRow(top: 0, bottom: 8)
             }
 
+            if alertStops > 0 {
+                Button(action: onWeather) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                        Text("Weather alerts are in force at \(Fmt.plural(alertStops, "stop")). Tap to read them.")
+                            .font(.footnote)
+                            .foregroundStyle(Color.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .plainRow(top: 0, bottom: 8)
+            }
+
             ForEach(itinerary.longDays) { day in
                 Button(action: onSmart) {
                     HStack(spacing: 10) {
@@ -949,6 +995,9 @@ struct PlanTab: View {
                 StopRow(stop: trip.stops[row.index], row: row, day: itinerary.day(row.day),
                         isLast: row.index == trip.stops.count - 1, routing: routing,
                         legName: trip.legInto(row.index)?.name ?? "",
+                        forecast: forecast(for: row),
+                        alertCount: weather[Weather.cacheKey(trip.stops[row.index].coordinate)]?.alerts.count ?? 0,
+                        onWeather: onWeather,
                         onLeg: { onLeg(row.index) })
                     .contentShape(Rectangle())
                     .onTapGesture { onSelect(trip.stops[row.index]) }
@@ -988,7 +1037,22 @@ struct StopRow: View {
     let isLast: Bool
     let routing: Bool
     var legName: String = ""
+    var forecast: DayWeather? = nil
+    var alertCount: Int = 0
+    var onWeather: () -> Void = {}
     var onLeg: () -> Void = {}
+
+    /// A line worth the traveler's attention: a missed time, or what the weather means here.
+    private var advisory: (text: String, good: Bool)? {
+        if row.leavesBeforeArrival { return ("Your leave time is before you can get here", false) }
+        if row.lateBy > 0, let target = stop.arriveBy {
+            return ("\(Fmt.duration(row.lateBy)) later than your \(Fmt.time(target)) target", false)
+        }
+        if let forecast, let note = Weather.notes(forecast, kind: stop.kind).first {
+            return (note, note.hasPrefix("Good"))
+        }
+        return nil
+    }
 
     private var subtitle: String {
         if row.index == 0 {
@@ -999,8 +1063,12 @@ struct StopRow: View {
             return routing ? "Finding the route…" : "Route not loaded"
         }
         var text = "Arrive \(Fmt.time(arrive))"
-        if stop.nights > 0 {
-            text += " · \(Fmt.plural(stop.nights, "night"))"
+        if !isLast, stop.departAt != nil, let leave = row.depart, !row.leavesBeforeArrival {
+            // A fixed leave time: say when, with the day if it is not today.
+            let sameDay = Calendar.current.isDate(leave, inSameDayAs: arrive)
+            text += " · leave \(sameDay ? "" : Fmt.dayDate(leave) + " ")\(Fmt.time(leave))"
+        } else if row.nights > 0 {
+            text += " · \(Fmt.plural(row.nights, "night"))"
         } else if !isLast && stop.dwellMinutes > 0 {
             text += " · \(Fmt.duration(Double(stop.dwellMinutes) * 60)) stop"
         }
@@ -1073,9 +1141,20 @@ struct StopRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .monospacedDigit()
+                    if let advisory {
+                        Text(advisory.text)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(advisory.good ? Color.green : Color.orange)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 6)
-                if stop.nights > 0 {
+                if forecast != nil || alertCount > 0 {
+                    WeatherChip(day: forecast, alerts: alertCount)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onWeather() }
+                }
+                if row.nights > 0 {
                     Image(systemName: "moon.stars.fill")
                         .font(.footnote)
                         .foregroundStyle(Theme.color(for: .lodging))

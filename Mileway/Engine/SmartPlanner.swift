@@ -27,10 +27,18 @@ enum SmartPlanner {
     static let lunchWindow = 12.0 * 60 ..< 14.5 * 60
     static let dinnerWindow = 18.0 * 60 ..< 20.5 * 60
 
-    static func suggestions(for trip: Trip, limit: Int = 40) -> [Suggestion] {
+    static func suggestions(for trip: Trip, limit: Int = 40, calendar: Calendar = .current) -> [Suggestion] {
         let n = trip.stops.count
         guard n >= 2 else { return [] }
         let s = trip.settings
+        // The itinerary knows the real nights and leave times, including fixed ones.
+        let rows = ItineraryBuilder.build(trip, calendar: calendar).rows
+        func nightsAt(_ i: Int) -> Int { i < rows.count ? rows[i].nights : trip.stops[i].nights }
+        func leaveMinutes(_ i: Int) -> Double? {
+            guard trip.stops[i].departAt != nil, i < rows.count, let d = rows[i].depart else { return nil }
+            let c = calendar.dateComponents([.hour, .minute], from: d)
+            return Double((c.hour ?? 0) * 60 + (c.minute ?? 0))
+        }
         let step = 300.0
         let maxDrive = max(1, s.maxDriveHoursPerDay) * 3600
         let breakEvery = max(0.5, s.breakEveryHours) * 3600
@@ -45,7 +53,7 @@ enum SmartPlanner {
         func remainingToday(_ i: Int, _ elapsed: Double) -> Double {
             var r = legSeconds[i] - elapsed
             var j = i
-            while j < n - 1 && trip.stops[j].nights == 0 {
+            while j < n - 1 && nightsAt(j) == 0 {
                 j += 1
                 r += legSeconds[j]
             }
@@ -58,7 +66,7 @@ enum SmartPlanner {
             var j = i
             while true {
                 if trip.stops[j].kind == .food { return r }
-                if trip.stops[j].nights > 0 || j >= n - 1 { return nil }
+                if nightsAt(j) > 0 || j >= n - 1 { return nil }
                 j += 1
                 r += legSeconds[j]
             }
@@ -66,7 +74,7 @@ enum SmartPlanner {
 
         var out: [Suggestion] = []
         var day = 1
-        var clock = Double(s.departMinutes)
+        var clock = leaveMinutes(0) ?? Double(s.departMinutes)
         var driveToday = 0.0
         var sinceBreak = 0.0
         var milesSinceFuel = 0.0
@@ -180,13 +188,17 @@ enum SmartPlanner {
                 if (10.5 * 60 ..< 14.5 * 60).contains(tod) { hadLunch = true }
                 if (16.5 * 60 ..< 20.5 * 60).contains(tod) { hadDinner = true }
             }
-            if stop.nights > 0 {
-                day += stop.nights
-                clock = Double(s.departMinutes)
+            if nightsAt(i) > 0 {
+                day += nightsAt(i)
+                clock = leaveMinutes(i) ?? Double(s.departMinutes)
                 driveToday = 0
                 sinceBreak = 0
                 hadLunch = false
                 hadDinner = false
+            } else if let leave = leaveMinutes(i), i < n - 1 {
+                // Same-day fixed leave time: a real pause if it is later than arrival.
+                if leave - timeOfDay() >= 10 { sinceBreak = 0 }
+                clock = max(clock, clock - timeOfDay() + leave)
             } else {
                 clock += Double(max(0, stop.dwellMinutes))
                 if stop.dwellMinutes >= 10 { sinceBreak = 0 }

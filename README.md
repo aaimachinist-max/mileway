@@ -10,6 +10,8 @@ A road trip planner for iPhone (iOS 26 or later). Native SwiftUI, Apple Maps for
 - **Ask Mileway.** Type or dictate a request such as "find the nearest gas station ahead and add it", "add a hotel near Roanoke" or "stay 2 nights in Asheville". Apple's on-device model reads the request where available; a keyword reader covers every other iPhone. The app then finds the place and changes the trip, with Undo.
 - **Map like Apple Maps.** Search the map, tap any place for its details and Apple's info card, add it as a stop, and switch between standard, satellite and hybrid with traffic.
 - **Route choices.** Tap any drive to compare the routes Apple Maps offers and pick one; the choice sticks. Or use Route through on the map to pull the route through any road or town.
+- **Weather.** Each stop shows the forecast for the day you'll be there, with plain advice for outdoor stops and any US weather alerts in force. Free sources, no key: Open-Meteo forecasts and National Weather Service alerts.
+- **Fixed times.** Give any stop a set leave time or an arrive-by time; the plan fits around them and warns when one can't be met.
 - **Send a trip.** Send the whole trip as a `.mileway` file by Messages, AirDrop or Mail; anyone with Mileway opens it as their own copy, route included.
 - **Budget.** Gas from your mpg and price, hotels from nights and rooms, food per person per day, costs on stops, and one-off expenses. Total, per person and per day.
 - **Day by day.** Arrival and departure times, a color per day on the map, and a warning when a day runs past your limit.
@@ -21,7 +23,7 @@ A road trip planner for iPhone (iOS 26 or later). Native SwiftUI, Apple Maps for
 - `Mileway/Engine/` - planning logic, Foundation only. Runs and is tested on any machine.
 - `Mileway/Services/` - storage, Apple Maps routing and search, location.
 - `Mileway/Views/` - screens.
-- `ci/engine-tests/` - 160 checks on the engine.
+- `ci/engine-tests/` - 195 checks on the engine.
 - `.github/workflows/build.yml` - a push to `main` tests the engine, archives, and uploads to TestFlight.
 
 ## Working rule

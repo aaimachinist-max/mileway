@@ -418,6 +418,113 @@ do {
     check(b.anchor == .mile(120), "model mile: \(b)")
 }
 
+// MARK: Fixed leave and arrive-by times
+
+do {
+    func at(_ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+        utc.date(from: DateComponents(year: 2027, month: 3, day: day, hour: hour, minute: minute))!
+    }
+    var trip = Trip(name: "Timed", startDate: date(2027, 3, 6))
+    trip.settings.departMinutes = 8 * 60
+    trip.settings.rooms = 1
+    trip.settings.lodgingPerNight = 100
+    trip.stops = [
+        Stop(name: "Atlanta", coordinate: atlanta, kind: .start),
+        Stop(name: "Nashville", coordinate: nashville, kind: .waypoint, dwellMinutes: 30),
+        Stop(name: "Louisville", coordinate: louisville, kind: .waypoint, dwellMinutes: 30),
+        Stop(name: "Chicago", coordinate: chicago, kind: .destination),
+    ]
+    trip = routed(trip)
+    let base = ItineraryBuilder.build(trip, calendar: utc)
+
+    // Leave home at 6:15 instead of the default 8:00.
+    trip.stops[0].departAt = at(6, 6, 15)
+    var it = ItineraryBuilder.build(trip, calendar: utc)
+    check(Fmt.time(it.rows[0].depart!, calendar: utc) == "6:15 AM", "the start's leave time starts the trip")
+    check(close(it.rows[1].arrive!.timeIntervalSince(base.rows[1].arrive!), -105 * 60, within: 1), "everything after moves 1 h 45 min earlier")
+
+    // A start on a different date moves the whole trip to that date.
+    trip.stops[0].departAt = at(9, 7)
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(utc.component(.day, from: it.days[0].date) == 9 && it.dayCount == 1, "a start date on the first stop becomes day 1")
+    trip.stops[0].departAt = at(6, 8)
+
+    // Leave Nashville at a fixed time later the same day: a longer stop, no night.
+    trip.stops[1].departAt = at(6, 14)
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(Fmt.time(it.rows[1].depart!, calendar: utc) == "2:00 PM" && it.rows[1].nights == 0 && it.rows[2].day == 1, "same-day leave time holds you there, no overnight")
+
+    // Leave Nashville two mornings later: two nights, counted in days and lodging.
+    trip.stops[1].departAt = at(8, 9, 30)
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].nights == 2 && it.nights == 2 && it.rows[2].day == 3 && it.dayCount == 3, "a leave time two days on means two nights: nights \(it.rows[1].nights), days \(it.dayCount)")
+    check(Fmt.time(it.rows[1].depart!, calendar: utc) == "9:30 AM" && utc.component(.day, from: it.rows[1].depart!) == 8, "leaves at the fixed time")
+    check(it.rows[2].startsDay, "the next stop starts a new day")
+    check(CostBreakdown.compute(trip, itinerary: it).lodging == 200, "lodging counts the implied nights")
+    check(!SmartPlanner.suggestions(for: trip, calendar: utc).contains { $0.kind == .lunch && $0.day == 1 && $0.clockMinutes > 13 * 60 }, "smart plan follows the fixed times")
+
+    // A leave time before you can get there is flagged, not obeyed.
+    trip.stops[1].departAt = at(6, 9)
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[1].leavesBeforeArrival && it.rows[1].depart! >= it.rows[1].arrive!, "impossible leave time is flagged")
+
+    // Arrive-by: met or missed.
+    trip.stops[1].departAt = nil
+    trip.stops[3].arriveBy = at(6, 23)
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[3].lateBy == 0, "arriving before the target is fine")
+    trip.stops[3].arriveBy = at(6, 12)
+    it = ItineraryBuilder.build(trip, calendar: utc)
+    check(it.rows[3].lateBy > 3600, "arriving after the target reports how late: \(Fmt.duration(it.rows[3].lateBy))")
+
+    // Old saved stops (no time fields) still open; new ones round-trip.
+    let old = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Roanoke","address":"Roanoke, VA","coordinate":{"lat":37.271,"lon":-79.9414},"kind":"waypoint","dwellMinutes":60,"nights":0,"cost":0,"notes":"","phone":"","website":""}"#
+    let stop = try? JSONDecoder().decode(Stop.self, from: Data(old.utf8))
+    check(stop != nil && stop?.departAt == nil && stop?.arriveBy == nil && stop?.dwellMinutes == 60, "stops saved by earlier builds still open")
+    let back = try! JSONDecoder().decode(Stop.self, from: try! JSONEncoder().encode(trip.stops[3]))
+    check(back == trip.stops[3], "fixed times are saved")
+}
+
+// MARK: Weather
+
+do {
+    // A real Open-Meteo answer (trimmed to three days), plus a null rain chance as far-out days have.
+    let forecast = #"{"latitude":33.759865,"longitude":-84.39586,"utc_offset_seconds":-18000,"timezone":"America/New_York","daily_units":{"time":"iso8601","weather_code":"wmo code"},"daily":{"time":["2026-12-11","2026-12-12","2026-12-13","2026-12-14"],"weather_code":[3,3,51,95],"temperature_2m_max":[51.7,55.1,52.5,70.2],"temperature_2m_min":[39.0,35.1,47.2,50.0],"precipitation_probability_max":[4,1,85,null],"wind_speed_10m_max":[15.1,10.5,11.7,33.4]}}"#
+    let days = Weather.parseForecast(Data(forecast.utf8))
+    check(days.count == 4, "four forecast days, got \(days.count)")
+    check(days[0].date == "2026-12-11" && days[0].code == 3 && days[0].high == 51.7 && days[0].low == 39.0 && days[0].rainChance == 4, "first day reads correctly: \(days.first.map { "\($0)" } ?? "")")
+    check(days[3].rainChance == nil && days[3].wind == 33.4, "a missing rain chance stays unknown")
+    check(Weather.parseForecast(Data("{}".utf8)).isEmpty && Weather.parseForecast(Data("nope".utf8)).isEmpty, "bad forecast data gives nothing")
+    check(Weather.temps(days[0]) == "52° / 39°", "temps: \(Weather.temps(days[0]))")
+    check(Weather.describe(3).label == "Cloudy" && Weather.describe(95).symbol == "cloud.bolt.rain.fill" && Weather.describe(1234).label == "Mixed", "codes become words")
+
+    check(Weather.day(date(2026, 12, 13), in: days, calendar: utc)?.code == 51, "finds the forecast for the day you arrive")
+    check(Weather.day(date(2027, 1, 20), in: days, calendar: utc) == nil, "no forecast beyond its range")
+    check(Weather.dayKey(date(2026, 3, 6), calendar: utc) == "2026-03-06", "day keys are zero-padded")
+
+    check(Weather.notes(days[2], kind: .park).contains { $0.contains("85% chance of rain") }, "rainy park day suggests a backup: \(Weather.notes(days[2], kind: .park))")
+    check(Weather.notes(days[2], kind: .fuel).isEmpty, "drizzle does not matter at a gas stop")
+    check(Weather.notes(days[3], kind: .lodging) == ["Thunderstorms expected", "Windy, up to 33 mph"], "storm and wind are flagged anywhere: \(Weather.notes(days[3], kind: .lodging))")
+    let beach = DayWeather(date: "2027-06-01", code: 1, high: 82, low: 66, rainChance: 5, wind: 8)
+    check(Weather.notes(beach, kind: .scenic) == ["Good day to be outside"], "a fine day says so: \(Weather.notes(beach, kind: .scenic))")
+    let snow = DayWeather(date: "2026-12-26", code: 75, high: 28, low: 15, rainChance: 90, wind: 12)
+    check(Weather.notes(snow, kind: .waypoint).first == "Heavy snow: check roads before you go", "heavy snow leads: \(Weather.notes(snow, kind: .waypoint))")
+    let hot = DayWeather(date: "2027-07-04", code: 0, high: 99, low: 78, rainChance: 0, wind: 5)
+    check(Weather.notes(hot, kind: .playground) == ["Very hot: go early and bring water"], "heat warning: \(Weather.notes(hot, kind: .playground))")
+
+    // National Weather Service alerts.
+    let alerts = #"{"type":"FeatureCollection","features":[{"id":"x1","type":"Feature","properties":{"id":"urn:1","areaDesc":"Fulton; DeKalb","status":"Actual","messageType":"Alert","severity":"Moderate","event":"Wind Advisory","headline":"Wind Advisory until 6 PM","instruction":"Secure outdoor objects.\nUse caution.","ends":"2026-12-11T18:00:00-05:00"}},{"id":"x2","type":"Feature","properties":{"id":"urn:2","areaDesc":"Fulton","status":"Actual","messageType":"Alert","severity":"Severe","event":"Winter Storm Warning","headline":"Winter Storm Warning","instruction":null,"ends":null,"expires":"2026-12-12T06:00:00-05:00"}},{"id":"x3","type":"Feature","properties":{"id":"urn:3","status":"Test","messageType":"Alert","severity":"Extreme","event":"Tornado Warning"}},{"id":"x4","type":"Feature","properties":{"id":"urn:4","status":"Actual","messageType":"Update","severity":"Moderate","event":"Wind Advisory","headline":"dup"}}],"title":"Current watches"}"#
+    let list = Weather.parseAlerts(Data(alerts.utf8))
+    check(list.map(\.event) == ["Winter Storm Warning", "Wind Advisory"], "alerts: serious first, tests and duplicates dropped: \(list.map(\.event))")
+    check(list[0].isSerious && !list[1].isSerious && list[0].ends == "2026-12-12T06:00:00-05:00" && list[1].instruction == "Secure outdoor objects. Use caution.", "alert details read correctly")
+    check(Weather.parseAlerts(Data(#"{"type":"FeatureCollection","features":[]}"#.utf8)).isEmpty && Weather.parseAlerts(Data("x".utf8)).isEmpty, "no alerts and bad data are both empty")
+
+    let url = Weather.forecastURL(atlanta)!.absoluteString
+    check(url.hasPrefix("https://api.open-meteo.com/v1/forecast?latitude=33.7490&longitude=-84.3880&daily=weather_code,temperature_2m_max") && url.contains("temperature_unit=fahrenheit") && url.contains("forecast_days=16"), "forecast url: \(url)")
+    check(Weather.alertsURL(atlanta)!.absoluteString == "https://api.weather.gov/alerts/active?point=33.7490,-84.3880", "alerts url")
+    check(Weather.cacheKey(atlanta) == Weather.cacheKey(Coordinate(lat: 33.71, lon: -84.42)) && Weather.cacheKey(atlanta) != Weather.cacheKey(nashville), "nearby stops share a forecast")
+}
+
 // MARK: Older saved data
 
 do {
