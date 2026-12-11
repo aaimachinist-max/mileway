@@ -8,7 +8,8 @@ enum PanelDetent: Hashable {
 
     func height(in total: CGFloat) -> CGFloat {
         switch self {
-        case .peek: return 150
+        // Just the handle and the trip's numbers, so the map has the screen.
+        case .peek: return 78
         case .half: return max(300, total * 0.5)
         case .full: return max(320, total - 6)
         }
@@ -16,6 +17,9 @@ enum PanelDetent: Hashable {
 }
 
 /// A card that slides up over the map. Drag the top area to resize it.
+///
+/// The card is always laid out at its full height and only moved up and
+/// down, so dragging never makes the list inside lay itself out again.
 struct BottomPanel<Header: View, Content: View>: View {
     @Binding var detent: PanelDetent
     let total: CGFloat
@@ -24,8 +28,10 @@ struct BottomPanel<Header: View, Content: View>: View {
     @GestureState private var drag: CGFloat = 0
 
     var body: some View {
-        let base = detent.height(in: total)
-        let height = min(max(320, total - 6), max(110, base - drag))
+        let full = PanelDetent.full.height(in: total)
+        let rest = detent.height(in: total)
+        // A little give past either end, so the card does not stop dead.
+        let visible = min(full + 12, max(PanelDetent.peek.height(in: total) - 12, rest - drag))
 
         VStack(spacing: 0) {
             VStack(spacing: 10) {
@@ -38,12 +44,14 @@ struct BottomPanel<Header: View, Content: View>: View {
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 6)
+                // Measured against the screen: the card moves under the finger,
+                // so its own coordinates would feed the movement back into the drag.
+                DragGesture(minimumDistance: 4, coordinateSpace: .global)
                     .updating($drag) { value, state, _ in
                         state = value.translation.height
                     }
                     .onEnded { value in
-                        let target = base - value.predictedEndTranslation.height
+                        let target = rest - value.predictedEndTranslation.height
                         let options: [PanelDetent] = [.peek, .half, .full]
                         let nearest = options.min { a, b in
                             abs(a.height(in: total) - target) < abs(b.height(in: total) - target)
@@ -54,17 +62,20 @@ struct BottomPanel<Header: View, Content: View>: View {
 
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                // The part of the card below the screen: lists keep their last rows reachable.
+                .safeAreaPadding(.bottom, max(0, full - rest))
                 .clipped()
         }
-        .frame(height: height, alignment: .top)
+        .frame(height: full, alignment: .top)
         .background {
             UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26, style: .continuous)
                 .fill(.regularMaterial)
                 .shadow(color: .black.opacity(0.16), radius: 16, y: -3)
-                .ignoresSafeArea(edges: .bottom)
+                .padding(.bottom, -400)
         }
-        .animation(.spring(response: 0.36, dampingFraction: 0.86), value: detent)
-        .animation(.spring(response: 0.3, dampingFraction: 0.9), value: drag == 0)
+        .offset(y: full - visible)
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: detent)
+        .animation(.spring(response: 0.28, dampingFraction: 0.9), value: drag == 0)
     }
 }
 
@@ -99,6 +110,8 @@ struct TripView: View {
 
     @State private var camera: MapCameraPosition = .automatic
     @State private var detent: PanelDetent = .half
+    /// Which way the header arrow steps the panel from the middle position.
+    @State private var panelGoesUp = true
     @State private var tab: PlannerTab = .plan
     @State private var editingStop: Stop?
     @State private var showAddStop = false
@@ -600,15 +613,20 @@ struct TripView: View {
                     .fixedSize()
                 }
                 Button {
-                    detent = detent == .full ? .half : .full
+                    // One step at a time: down, part way, full. The arrow turns round at each end.
+                    switch detent {
+                    case .peek: detent = .half; panelGoesUp = true
+                    case .full: detent = .half; panelGoesUp = false
+                    case .half: detent = panelGoesUp ? .full : .peek
+                    }
                 } label: {
-                    Image(systemName: detent == .full ? "chevron.down" : "chevron.up")
+                    Image(systemName: detent == .full || (detent == .half && !panelGoesUp) ? "chevron.down" : "chevron.up")
                         .font(.footnote.weight(.bold))
                         .foregroundStyle(.secondary)
                         .frame(width: 30, height: 30)
                         .background(Color.primary.opacity(0.07), in: Circle())
                 }
-                .accessibilityLabel(detent == .full ? "Show the map" : "Show the full plan")
+                .accessibilityLabel(detent == .full || (detent == .half && !panelGoesUp) ? "Lower the plan" : "Raise the plan")
             }
             Picker("View", selection: $tab) {
                 ForEach(PlannerTab.allCases) { t in
