@@ -115,6 +115,8 @@ struct TripView: View {
     @State private var tab: PlannerTab = .plan
     @State private var editingStop: Stop?
     @State private var showAddStop = false
+    /// The stop a new one is being added in front of, from the + on the plan's rail.
+    @State private var insertBefore: Stop?
     @State private var showSettings = false
     @State private var showSmartPlan = false
     @State private var showAssistant = false
@@ -219,6 +221,21 @@ struct TripView: View {
         .sheet(isPresented: $showAddStop) {
             PlaceSearchSheet(title: "Add a stop", near: trip.stops.last?.coordinate) { place in
                 store.addStop(place.asStop(), to: tripID)
+                haptic += 1
+                withAnimation { camera = .automatic }
+            }
+        }
+        .sheet(item: $insertBefore) { next in
+            let index = trip.stops.firstIndex { $0.id == next.id } ?? trip.stops.count
+            let previous = index > 0 ? trip.stops[index - 1] : nil
+            PlaceSearchSheet(title: previous == nil ? "Add a stop before \(next.name)" : "Add between \(previous!.name) and \(next.name)",
+                             near: previous?.coordinate ?? next.coordinate) { place in
+                store.update(tripID) { t in
+                    // Exactly where the + was, not wherever the detour is shortest.
+                    let at = t.stops.firstIndex { $0.id == next.id } ?? t.stops.count
+                    t.stops.insert(place.asStop(), at: at)
+                }
+                store.route(tripID)
                 haptic += 1
                 withAnimation { camera = .automatic }
             }
@@ -654,6 +671,7 @@ struct TripView: View {
                     onSmart: { showSmartPlan = true },
                     onAsk: { showAssistant = true },
                     onLeg: { index in openRouteChoice(index) },
+                    onInsert: { insertBefore = $0 },
                     onMove: { source, destination in
                         store.update(tripID) { $0.stops.move(fromOffsets: source, toOffset: destination) }
                         store.route(tripID)
@@ -924,6 +942,7 @@ struct PlanTab: View {
     let onSmart: () -> Void
     let onAsk: () -> Void
     let onLeg: (Int) -> Void
+    var onInsert: (Stop) -> Void = { _ in }
     let onMove: (IndexSet, Int) -> Void
     let onDelete: (IndexSet) -> Void
     let onRefresh: () -> Void
@@ -1058,7 +1077,8 @@ struct PlanTab: View {
                         forecast: forecast(for: row),
                         alertCount: weather[Weather.cacheKey(trip.stops[row.index].coordinate)]?.alerts.count ?? 0,
                         onWeather: onWeather,
-                        onLeg: { onLeg(row.index) })
+                        onLeg: { onLeg(row.index) },
+                        onInsert: { onInsert(trip.stops[row.index]) })
                     .contentShape(Rectangle())
                     .onTapGesture { onSelect(trip.stops[row.index]) }
                     .listRowSeparator(.hidden)
@@ -1152,6 +1172,8 @@ struct StopRow: View {
     var alertCount: Int = 0
     var onWeather: () -> Void = {}
     var onLeg: () -> Void = {}
+    /// Add a stop just before this one.
+    var onInsert: () -> Void = {}
 
     private let rail: CGFloat = 30
 
@@ -1262,7 +1284,18 @@ struct StopRow: View {
 
     private var drive: some View {
         HStack(spacing: 8) {
-            Color.clear.frame(width: rail, height: 1)
+            // Add a stop on this drive, right here in the order.
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Theme.accent, in: Circle())
+                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 2))
+                .frame(width: rail, height: 34)
+                .contentShape(Rectangle())
+                .onTapGesture { onInsert() }
+                .accessibilityLabel("Add a stop before \(stop.name)")
+                .accessibilityAddTraits(.isButton)
             if row.routed {
                 Label("\(row.estimated ? "about " : "")\(Fmt.duration(row.driveSeconds)) · \(Fmt.miles(row.driveMeters))\(legName.isEmpty ? "" : " · \(legName)")",
                       systemImage: "car.fill")
@@ -1281,7 +1314,7 @@ struct StopRow: View {
                     .background(Theme.accent.opacity(0.13), in: Capsule())
             }
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onTapGesture { onLeg() }
     }
