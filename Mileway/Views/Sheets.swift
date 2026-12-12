@@ -16,6 +16,9 @@ struct PlaceSearchSheet: View {
     var onResults: (([Place], String) -> Void)? = nil
     /// Called when the traveler asks to search the whole route for the typed words.
     var onRouteSearch: ((String) -> Void)? = nil
+    /// One drive of the trip. When set, the sheet can search along just that
+    /// drive, by category or by description, and list what it finds.
+    var driveLine: RouteLine? = nil
     let onPick: (Place) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -25,18 +28,26 @@ struct PlaceSearchSheet: View {
     @State private var busy = false
     @State private var message: String?
     @FocusState private var focused: Bool
+    /// Places found along the drive, nearest the start of it first.
+    @State private var found: [Place] = []
+    @State private var foundTitle: String?
+    @State private var searchingDrive = false
+    @State private var driveTask: Task<Void, Never>?
+
+    private var canSearchDrive: Bool { !(driveLine?.isEmpty ?? true) }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(onResults == nil ? "City, address or place" : "Place, address, or \"halal Indian restaurants\"", text: $text)
+                    TextField(onResults == nil && !canSearchDrive ? "City, address or place" : "Place, address, or \"halal Indian restaurants\"", text: $text)
                         .focused($focused)
                         .autocorrectionDisabled()
                         .submitLabel(.search)
                         .onSubmit {
-                            if !query.isEmpty, onResults != nil, center != nil { searchArea() }
+                            if !query.isEmpty, canSearchDrive { searchDrive(kind: .waypoint, words: query) }
+                            else if !query.isEmpty, onResults != nil, center != nil { searchArea() }
                         }
                     if !text.isEmpty {
                         Button {
@@ -51,6 +62,30 @@ struct PlaceSearchSheet: View {
                 .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
+
+                if canSearchDrive {
+                    // One tap for the usual things to look for on a drive.
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(StopKind.explorable, id: \.self) { kind in
+                                Button {
+                                    focused = false
+                                    searchDrive(kind: kind, words: nil)
+                                } label: {
+                                    Label(kind.label, systemImage: kind.symbol)
+                                        .font(.footnote.weight(.semibold))
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 7)
+                                        .foregroundStyle(Color.primary)
+                                        .background(Color.primary.opacity(0.07), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
+                }
 
                 List {
                     if let message {
@@ -83,7 +118,60 @@ struct PlaceSearchSheet: View {
                                 .font(.body.weight(.semibold))
                         }
                     }
-                    ForEach(completer.results, id: \.self) { result in
+                    if !query.isEmpty, canSearchDrive {
+                        Button {
+                            focused = false
+                            searchDrive(kind: .waypoint, words: query)
+                        } label: {
+                            Label("Search \"\(query)\" along this drive", systemImage: "road.lanes")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                    if let foundTitle {
+                        Section {
+                            ForEach(found) { place in
+                                Button {
+                                    onPick(place)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(place.name)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(Color.primary)
+                                            Text("\(Fmt.miles(place.routeMeters)) into this drive · \(Fmt.miles(place.offMeters)) off the road")
+                                                .font(.footnote)
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                            if !place.address.isEmpty {
+                                                Text(place.address)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.tertiary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(Theme.accent)
+                                    }
+                                }
+                            }
+                            if searchingDrive {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("Looking further along the drive…").font(.footnote).foregroundStyle(.secondary)
+                                }
+                            } else if found.isEmpty {
+                                Text("Nothing found along this drive. Try other words.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } header: {
+                            Text("\(foundTitle) along this drive")
+                        }
+                    }
+                    ForEach(foundTitle == nil ? completer.results : [], id: \.self) { result in
                         Button {
                             pick(result)
                         } label: {
@@ -104,9 +192,11 @@ struct PlaceSearchSheet: View {
                 .overlay {
                     if busy {
                         ProgressView().controlSize(.large)
-                    } else if text.isEmpty && !allowCurrentLocation {
+                    } else if text.isEmpty && !allowCurrentLocation && foundTitle == nil {
                         ContentUnavailableView("Search the map", systemImage: "map",
-                                               description: Text("Type a city, an address, or the name of a place."))
+                                               description: Text(canSearchDrive
+                                                                 ? "Type a place or address, describe what you want, or tap a category to see what is along this drive."
+                                                                 : "Type a city, an address, or the name of a place."))
                     }
                 }
             }
@@ -119,9 +209,15 @@ struct PlaceSearchSheet: View {
             }
             .onChange(of: text) { _, new in
                 message = nil
+                // Typing again goes back to suggestions.
+                driveTask?.cancel()
+                searchingDrive = false
+                foundTitle = nil
+                found = []
                 completer.update(new, near: near)
             }
             .onAppear { focused = true }
+            .onDisappear { driveTask?.cancel() }
             .disabled(busy)
         }
     }
@@ -145,6 +241,21 @@ struct PlaceSearchSheet: View {
             } else {
                 message = "Couldn't load that place. Check your connection and try again."
             }
+        }
+    }
+
+    /// Look along this one drive, for a kind of place or for the typed words.
+    private func searchDrive(kind: StopKind, words: String?) {
+        guard let driveLine, !driveLine.isEmpty else { return }
+        driveTask?.cancel()
+        found = []
+        foundTitle = words.map { "\"\($0)\"" } ?? kind.label
+        searchingDrive = true
+        driveTask = Task {
+            await PlaceSearch.alongRoute(kind: kind, line: driveLine, query: words) { places in
+                found = places
+            }
+            if !Task.isCancelled { searchingDrive = false }
         }
     }
 

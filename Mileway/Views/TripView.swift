@@ -229,7 +229,8 @@ struct TripView: View {
             let index = trip.stops.firstIndex { $0.id == next.id } ?? trip.stops.count
             let previous = index > 0 ? trip.stops[index - 1] : nil
             PlaceSearchSheet(title: previous == nil ? "Add a stop before \(next.name)" : "Add between \(previous!.name) and \(next.name)",
-                             near: previous?.coordinate ?? next.coordinate) { place in
+                             near: previous?.coordinate ?? next.coordinate,
+                             driveLine: index > 0 ? trip.legInto(index).map { RouteLine(leg: $0) } : nil) { place in
                 store.update(tripID) { t in
                     // Exactly where the + was, not wherever the detour is shortest.
                     let at = t.stops.firstIndex { $0.id == next.id } ?? t.stops.count
